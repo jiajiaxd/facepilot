@@ -1,0 +1,40 @@
+[project]
+name = "facepilot"
+version = "0.1.0"
+description = "Camera-only head pointer with dwell + mouth dual-condition confirmation (macOS demo)."
+readme = "README_zh.md"
+requires-python = ">=3.11,<3.13"
+# Deliberately pinned for the Tasks API and both Intel / Apple Silicon Mac wheels.
+# Do not also install opencv-python or headless variants.
+dependencies = [
+    "numpy==1.26.4",
+    "opencv-contrib-python==4.11.0.86",
+    "mediapipe==0.10.21",
+    # MediaPipe declares JAX even though this demo does not run JAX.
+    "jax==0.4.38",
+    "jaxlib==0.4.38",
+    "pywebview==6.2.1",
+    # 语音输入（--dictation）：本地 SenseVoice 识别 + 麦克风。sherpa-onnx-core 带 onnxruntime
+    # 动态库；PDM 锁文件不会自动记下这层依赖，所以显式列出。
+    "sherpa-onnx==1.13.8",
+    "sherpa-onnx-core==1.13.8",
+    "sounddevice==0.5.6",
+]
+
+[tool.pdm]
+distribution = false
+
+[tool.pdm.resolution]
+# Never compile the native packages from source. Pure-Python dependencies
+# (pywebview's proxy_tools only ships an sdist) may install from source.
+only-binary = ["numpy", "opencv-contrib-python", "mediapipe", "jax", "jaxlib",
+               "pyobjc-core", "pyobjc-framework-*", "sherpa-onnx", "sherpa-onnx-core"]
+
+[tool.pdm.scripts]
+practice = "python -m facepilot"
+control = "python -m facepilot --control"
+model = "python scripts/download_model.py"
+speech-model = "python scripts/download_speech_model.py"
+dictate = "python -m facepilot --control --dictation"
+test = "python -m unittest discover -s tests -v"
+summarize = "python scripts/summarize_logs.py logs --output results.csv"

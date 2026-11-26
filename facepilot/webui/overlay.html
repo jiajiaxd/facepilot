@@ -1,0 +1,207 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>FacePilot 叠加层</title>
+<style>
+  /* 透明、点击穿透的全屏叠加层：只画进度环、状态胶囊和顶部提示。 */
+  :root {
+    --ink: #1c313b;
+    --teal: #13a3c2;
+    --gold: #f2b92e;
+    --rec: #e0564a;
+    --font: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", sans-serif;
+  }
+  html, body {
+    margin: 0; width: 100%; height: 100%;
+    background: transparent !important;
+    overflow: hidden;
+    pointer-events: none;
+    -webkit-user-select: none; user-select: none;
+    font: 600 13px/1.3 var(--font);
+  }
+  [hidden] { display: none !important; }
+  .cursor { position: absolute; left: 0; top: 0; width: 0; height: 0; will-change: transform; }
+  .cursor svg { position: absolute; left: -32px; top: -32px; width: 64px; height: 64px; overflow: visible; }
+  .cursor .track { fill: none; stroke: rgba(28, 49, 59, .28); stroke-width: 5; }
+  .cursor .arc {
+    fill: none; stroke: var(--teal); stroke-width: 5; stroke-linecap: round;
+    transform: rotate(-90deg); transform-origin: 32px 32px;
+    filter: drop-shadow(0 0 1.5px rgba(255, 255, 255, .9));
+  }
+  .cursor.emph .arc { stroke: var(--gold); }
+  /* 刚锁定目标时环先放大再收回，提示“现在可以张嘴”。只在加上 .armed 时播放一次。 */
+  .cursor.armed svg { animation: lock .32s ease-out; }
+  @keyframes lock { from { transform: scale(1.45); } to { transform: scale(1); } }
+  .pill {
+    position: absolute; left: 30px; top: 22px;
+    padding: 4px 10px; border-radius: 999px;
+    background: rgba(28, 49, 59, .86); color: #fff;
+    white-space: nowrap;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, .18);
+  }
+  .cursor.emph .pill { background: rgba(138, 97, 0, .92); }
+  .ripple {
+    position: absolute; left: -16px; top: -16px; width: 32px; height: 32px;
+    border-radius: 50%; border: 3px solid var(--gold);
+    animation: ripple .55s ease-out forwards;
+  }
+  @keyframes ripple { to { transform: scale(3.2); opacity: 0; } }
+  .banner {
+    position: absolute; left: 50%; top: 42px; transform: translateX(-50%);
+    max-width: 70vw;
+    padding: 10px 18px; border-radius: 12px;
+    background: rgba(28, 49, 59, .9); color: #fff;
+    font-size: 15px; text-align: center;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, .22);
+  }
+  .banner small { display: block; margin-top: 3px; font-weight: 500; font-size: 13px; color: #cfe0db; }
+  .banner .bar { margin-top: 8px; height: 5px; border-radius: 3px; background: rgba(255, 255, 255, .2); overflow: hidden; }
+  .banner .bar i { display: block; height: 100%; width: 0; background: var(--teal); }
+  /* 语音输入：指针冻结，环表示剩余等待时间，顶部卡片显示音量和识别结果。 */
+  .cursor.dictating .arc { stroke: var(--rec); }
+  .cursor.dictating .pill { background: rgba(160, 44, 36, .92); }
+  .dict {
+    position: absolute; left: 50%; top: 42px; transform: translateX(-50%);
+    width: min(560px, 70vw);
+    padding: 10px 16px 12px; border-radius: 12px;
+    background: rgba(28, 49, 59, .92); color: #fff;
+    box-shadow: 0 6px 24px rgba(0, 0, 0, .22);
+  }
+  .dict-head { display: flex; align-items: center; gap: 8px; font-size: 15px; }
+  .dict-head i { width: 10px; height: 10px; border-radius: 50%; background: var(--rec); }
+  .dict.listening .dict-head i { animation: pulse 1s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .35; } }
+  .dict small { display: block; margin-top: 4px; font-weight: 500; font-size: 13px; color: #cfe0db; }
+  .dict .said { margin-top: 6px; font-size: 15px; font-weight: 500; color: #fff; overflow-wrap: anywhere; }
+  .dict .bar { margin-top: 8px; height: 5px; border-radius: 3px; background: rgba(255, 255, 255, .2); overflow: hidden; }
+  .dict .bar i { display: block; height: 100%; width: 0; background: var(--rec); transition: width .05s linear; }
+  /* 听写结束后的“撤销输入”虚拟按钮：叠加层点击穿透，命中判断在引擎里。 */
+  .undo { position: absolute; left: 0; top: 0; width: 0; height: 0; }
+  .undo-btn {
+    position: absolute; box-sizing: border-box;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    border-radius: 50%; border: 3px solid var(--gold);
+    background: rgba(28, 49, 59, .9); color: #fff; text-align: center;
+    box-shadow: 0 4px 16px rgba(0, 0, 0, .25);
+  }
+  .undo-btn b { font-size: 15px; }
+  .undo-btn small { font-weight: 500; font-size: 12px; color: #cfe0db; }
+  .undo-btn .bar { width: 56%; height: 4px; margin-top: 3px; border-radius: 2px; background: rgba(255, 255, 255, .2); overflow: hidden; }
+  .undo-btn .bar i { display: block; height: 100%; width: 100%; background: var(--gold); }
+  .undo.hover .undo-btn { background: rgba(138, 97, 0, .95); }
+</style>
+</head>
+<body>
+<div id="cursor" class="cursor" hidden>
+  <svg viewBox="0 0 64 64" aria-hidden="true">
+    <circle class="track" cx="32" cy="32" r="22"></circle>
+    <circle class="arc" cx="32" cy="32" r="22"></circle>
+  </svg>
+  <span id="pill" class="pill"></span>
+</div>
+<div id="banner" class="banner" hidden>
+  <span id="banner-title"></span>
+  <small id="banner-text"></small>
+  <div id="banner-progress" class="bar"><i id="banner-bar"></i></div>
+</div>
+<div id="dict" class="dict" hidden>
+  <div class="dict-head"><i></i><span id="dict-title"></span></div>
+  <small id="dict-message"></small>
+  <div id="dict-said" class="said" hidden></div>
+  <div class="bar"><i id="dict-level"></i></div>
+</div>
+<div id="undo" class="undo" hidden>
+  <div id="undo-btn" class="undo-btn"><b>↶ 撤销输入</b><small id="undo-chars"></small><div class="bar"><i id="undo-left"></i></div></div>
+</div>
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const ARC = 2 * Math.PI * 22;
+  const cursor = $("cursor"), pill = $("pill"), arc = cursor.querySelector(".arc");
+  const banner = $("banner"), bannerTitle = $("banner-title"), bannerText = $("banner-text");
+  const bannerProgress = $("banner-progress"), bannerBar = $("banner-bar");
+  const dict = $("dict"), dictTitle = $("dict-title"), dictMessage = $("dict-message");
+  const dictSaid = $("dict-said"), dictLevel = $("dict-level");
+  const undo = $("undo"), undoBtn = $("undo-btn"), undoChars = $("undo-chars"), undoLeft = $("undo-left");
+  let lastSelection = null;
+
+  function render(s) {
+    if (!s) return;
+    const [bx, by] = s.bounds;
+    const calibrating = s.calibration !== null;
+    const live = !calibrating && !s.paused && s.tracking && s.point !== null;
+    const d = s.dictation;
+    const dictating = !!d && d.state !== "IDLE";
+
+    cursor.hidden = !live;
+    if (live) {
+      const x = s.point[0] - bx, y = s.point[1] - by;
+      cursor.style.transform = `translate(${x}px, ${y}px)`;
+      const ring = ["DWELLING", "ARMED", "MOUTH_OPEN", "COOLDOWN", "DICTATION_WAIT"].includes(s.state);
+      arc.setAttribute("stroke-dasharray", `${ring ? Math.max(0.02, s.progress) * ARC : 0} ${ARC}`);
+      cursor.classList.toggle("emph", s.emphasis);
+      cursor.classList.toggle("armed", s.state === "ARMED");
+      cursor.classList.toggle("dictating", dictating);
+      // 指针停在 Chrome 输入框上：胶囊里加注“语音输入”，提示确认后会开始听写。
+      const hover = !!d && !!d.hover && !dictating;
+      pill.textContent = hover ? `${s.label} · 语音输入` : s.label;
+      pill.hidden = s.state === "READY";
+    }
+
+    // 语音输入卡片：优先于暂停/跟踪提示显示（听写不依赖人脸跟踪）。
+    dict.hidden = !dictating;
+    if (dictating) {
+      dict.classList.toggle("listening", d.state === "LISTENING");
+      dictTitle.textContent = s.label;
+      dictMessage.textContent = s.message;
+      dictSaid.textContent = d.text;
+      dictSaid.hidden = !d.text;
+      dictLevel.style.width = `${Math.max(0, Math.min(1, d.level)) * 100}%`;
+    }
+
+    // “撤销输入”按钮：坐标与指针相同（全局坐标减去显示器原点）。
+    const u = d && d.undo;
+    undo.hidden = !u;
+    if (u) {
+      undo.style.transform = `translate(${u.point[0] - bx}px, ${u.point[1] - by}px)`;
+      const size = 2 * u.radius;
+      Object.assign(undoBtn.style, { width: `${size}px`, height: `${size}px`,
+                                     left: `${-u.radius}px`, top: `${-u.radius}px` });
+      undoChars.textContent = `${u.chars} 字`;
+      undoLeft.style.width = `${Math.max(0, Math.min(1, u.left)) * 100}%`;
+      undo.classList.toggle("hover", !!u.hover);
+    }
+
+    // 校准、暂停或丢失跟踪时，在屏幕顶部居中提示。
+    banner.hidden = live || dictating;
+    if (!live) {
+      bannerTitle.textContent = calibrating ? s.label : (!s.tracking ? s.tracking_label || "未跟踪" : "已暂停");
+      bannerText.textContent = s.message;
+      bannerProgress.hidden = !calibrating;
+      bannerBar.style.width = `${Math.max(0, Math.min(1, s.progress)) * 100}%`;
+    }
+
+    const id = s.selection ? s.selection.id : 0;
+    if (lastSelection !== null && id !== lastSelection && s.selection) {
+      const r = document.createElement("i");
+      r.className = "ripple";
+      cursor.appendChild(r);
+      setTimeout(() => r.remove(), 600);
+    }
+    lastSelection = id;
+  }
+
+  const api = () => (window.pywebview && window.pywebview.api) || null;
+  async function loop() {
+    try { const a = api(); if (a) render(await a.state()); } catch (err) { /* 忽略 */ }
+    setTimeout(() => requestAnimationFrame(loop), 12);
+  }
+  if (window.FACEPILOT_PREVIEW) render(window.FACEPILOT_PREVIEW);
+  else if (api()) loop();
+  else window.addEventListener("pywebviewready", loop, { once: true });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+models/*.task
+models/*.download
+models/speech/
+logs/
+.DS_Store
+.pdm-python
+profiles/*.json
+!profiles/default.json

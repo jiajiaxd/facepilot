@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FacePilot 面部指针</title>
+<link rel="stylesheet" href="main.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <h1>FacePilot <span>面部指针</span></h1>
+    <p>头动定位 + 有意选择</p>
+  </div>
+  <div class="tags">
+    <span id="tag-kind" class="tag">虚拟靶场</span>
+    <span id="tag-mode" class="tag tag-quiet">方式：停留 + 张嘴</span>
+  </div>
+</header>
+
+<main class="layout">
+  <section class="panel arena-panel" aria-label="靶场">
+    <!-- 靶场：坐标单位与日志一致（练习画布像素） -->
+    <div id="view-targets" class="view">
+      <div class="panel-head">
+        <span class="eyebrow">选中青绿色目标</span>
+        <span id="targets-stats" class="stats"></span>
+      </div>
+      <svg id="arena" class="arena" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+        <g id="grid"></g>
+        <g id="target" class="target">
+          <circle class="halo"></circle>
+          <circle class="disc"></circle>
+          <text class="num" dominant-baseline="central" text-anchor="middle"></text>
+        </g>
+        <g id="ripples"></g>
+        <g id="pointer" class="pointer">
+          <circle class="ring" r="12"></circle>
+          <line x1="-17" x2="17" y1="0" y2="0"></line>
+          <line y1="-17" y2="17" x1="0" x2="0"></line>
+          <circle class="track" r="23"></circle>
+          <circle class="arc" r="23"></circle>
+        </g>
+      </svg>
+    </div>
+
+    <!-- 无意图观察任务：文字在下，指针图层在上 -->
+    <div id="view-idle" class="idle-layer prose" hidden>
+      <h2>无点击观察</h2>
+      <p>保持控制开启，但不要有意选择。</p>
+      <p>阅读这段文字、四处看看、自然眨眼，然后和协助者说几句话。</p>
+      <p>期间产生的每一次选择都记为<strong>非预期选择</strong>。三种方式请使用同一份任务脚本。</p>
+      <div class="idle-numbers">
+        <div><span class="k">有效观察时间</span><span id="idle-time" class="v">0.0 / 60 秒</span></div>
+        <div><span class="k">非预期选择</span><span id="idle-clicks" class="v accent">0</span></div>
+      </div>
+      <div class="bar"><i id="idle-bar"></i></div>
+    </div>
+
+    <!-- 系统鼠标模式：主显示器缩略图 -->
+    <div id="view-control" class="view prose" hidden>
+      <h2>正在控制主显示器</h2>
+      <p>下方是桌面指针的缩略图；屏幕上的半透明叠加层会在真实光标旁显示进度与状态。</p>
+      <p>当前动作：<strong id="control-action" class="accent">左键单击</strong></p>
+      <ul>
+        <li id="control-pause-hint">持续张嘴 1.6 秒可暂停或恢复。</li>
+        <li>人脸跟踪丢失会立即暂停控制。</li>
+        <li id="control-dict-hint" hidden>语音输入：点进 Chrome 输入框后直接说话，停顿约 2 秒自动结束；移动头部取消。单独说“删掉”撤销上一句；结束后指针下方的“撤销输入”可撤销整段。</li>
+        <li>不做眼动估计，不保存摄像头画面。</li>
+      </ul>
+      <div id="desk" class="desk"><i id="desk-dot"></i></div>
+    </div>
+
+    <!-- 校准提示 -->
+    <div id="calib" class="calib" hidden>
+      <div class="calib-card">
+        <span class="eyebrow" id="calib-step">校准</span>
+        <p id="calib-text"></p>
+        <div class="bar"><i id="calib-bar"></i></div>
+      </div>
+    </div>
+
+    <div id="done" class="done" hidden>
+      <div class="done-card">
+        <strong>本轮完成</strong>
+        <p id="done-text">按 Esc 结束本轮。</p>
+      </div>
+    </div>
+  </section>
+
+  <aside class="panel side" aria-label="状态">
+    <figure class="camera">
+      <img id="camera-img" alt="摄像头预览" hidden>
+      <figcaption id="camera-empty">
+        <strong id="camera-title">摄像头预览</strong>
+        <span id="camera-sub">正在等待画面</span>
+      </figcaption>
+    </figure>
+
+    <div class="status">
+      <div id="status-label" class="status-label">已暂停</div>
+      <div class="bar"><i id="status-bar"></i></div>
+    </div>
+
+    <div class="meter">
+      <div class="meter-head">
+        <span>张嘴程度 <code>jawOpen</code> <b id="mouth-value">0.00</b></span>
+        <span id="thresholds" class="muted"></span>
+      </div>
+      <div class="bar meter-bar">
+        <i id="mouth-bar"></i>
+        <s id="tick-open" class="tick tick-open"></s>
+        <s id="tick-close" class="tick tick-close"></s>
+      </div>
+    </div>
+
+    <div id="dict-panel" class="dict-panel" hidden>
+      <div class="meter-head">
+        <span>语音输入 <b id="dict-state">待命</b></span>
+        <span id="dict-hint" class="muted"></span>
+      </div>
+      <div class="bar dict-level"><i id="dict-level"></i></div>
+      <p id="dict-text" class="dict-text"></p>
+    </div>
+
+    <dl class="facts">
+      <div><dt>处理帧率</dt><dd id="fps">0.0 帧/秒</dd></div>
+      <div><dt>跟踪</dt><dd id="tracking">—</dd></div>
+    </dl>
+
+    <ul class="hints">
+      <li id="hint-select">停稳后短暂张嘴再闭嘴：选择</li>
+      <li id="hint-pause">持续张嘴 1.6 秒：暂停 / 恢复</li>
+      <li>每次动作前先闭嘴</li>
+    </ul>
+
+    <div class="keys">
+      <button type="button" data-cmd="toggle_pause"><kbd>P</kbd>暂停/恢复</button>
+      <button type="button" data-cmd="recenter"><kbd>C</kbd>重设中立</button>
+      <button type="button" data-cmd="recalibrate_mouth"><kbd>M</kbd>张嘴校准</button>
+      <button type="button" data-cmd="dictate" id="btn-dictate" hidden><kbd>D</kbd>语音输入</button>
+      <button type="button" data-cmd="quit"><kbd>Esc</kbd>退出</button>
+    </div>
+  </aside>
+</main>
+
+<footer class="footer">
+  <p id="message" class="message" aria-live="polite">正在启动…</p>
+  <p class="fine">仅用普通 RGB 摄像头 · 本地处理 · 研究原型</p>
+</footer>
+
+<script src="main.js"></script>
+</body>
+</html>

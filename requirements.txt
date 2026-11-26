@@ -1,0 +1,15 @@
+# Deliberately pinned for the Tasks API and both Intel / Apple Silicon Mac wheels.
+# Python 3.11 is recommended. Do not also install opencv-python or headless variants.
+numpy==1.26.4
+opencv-contrib-python==4.11.0.86
+mediapipe==0.10.21
+# MediaPipe declares JAX even though this demo does not run JAX.
+# Older fixed versions retain Intel Mac wheels and avoid broad resolver backtracking.
+jax==0.4.38
+jaxlib==0.4.38
+# 界面：系统 WebKit 窗口（macOS 上会一并安装 PyObjC）。
+pywebview==6.2.1
+# 语音输入（--dictation）：本地 SenseVoice 识别 + 麦克风。
+sherpa-onnx==1.13.8
+sherpa-onnx-core==1.13.8
+sounddevice==0.5.6
