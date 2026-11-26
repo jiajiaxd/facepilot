@@ -47,7 +47,7 @@
 4. 待听时不说话：3 秒后静默退出，输入框里没有多余内容。待听时移头：立即取消。听写中移头：提前结束，已说的话照常输入。
 5. 听写期间张嘴说话，不应产生任何点击或暂停；结束后停在输入框上不动，不应再次点击。
 6. 听写中按 P、移动触控板、按 C/M：立即停止，未识别的部分不输入。
-7. 日志里有 `focus_check`、`dictation_wait`、`dictation_listening`、`text_typed`、`dictation_end`，并且**没有识别出的文字本身**。
+7. 日志里有 `focus_check`、`dictation_wait`、`dictation_mic_ready`、`dictation_listening`、`speech`、`speech_segment`、`text_typed`、`dictation_stop`（带 `move_px`、`max_move_px`、`outside_s`）、`dictation_end`，并且**没有识别出的文字本身**。
 7a. 删除：说两句后单独说“删掉”，Chrome 里只少了第二句，“删掉”两个字没有被输入；再说“删掉”删去第一句，第三次只提示没有可删除的，原来输入框里已有的文字不受影响。说“请删除这个文件”应照常输入。分别在普通输入框、textarea、在线文档编辑区、开启输入法时各试一次，记录 SenseVoice 是否把“删掉”识别成别的字。
 7b. 撤销按钮：听写结束后指针下方出现“撤销输入”，移过去确认，本次输入的文字全部删除，按钮下面的网页没有被点击；不理会时 8 秒后消失；点别处时立即消失且不删除任何字。日志里有 `undo_offered`、`dictation_undo` 或 `undo_offer_end`。停留 + 张嘴模式：指针进入按钮后不用停留，短暂张嘴即撤销；撤销后输入框仍有焦点时自动重新待听（`dictation_wait` 的 `source` 为 `after_undo`）。
 7c. 悬停提示：指针停稳在 Chrome 输入框上，顶部提示变为“……即可开始语音输入”，胶囊显示“· 语音输入”；移到按钮或空白处提示消失。日志里有 `hover_editable`。

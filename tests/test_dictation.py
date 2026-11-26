@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+from dataclasses import replace
 
 import numpy as np
 
@@ -16,7 +17,9 @@ from facepilot.engine import Session
 from facepilot.speech import Listener, SpeechEvent
 from facepilot.vision import FaceSignal
 
-CFG = DictationConfig(wait_s=2.0, end_silence_s=1.0, max_s=10.0, move_radius=50.0)
+# 无宽限期、出界一帧即算移动：基本状态机测试用。宽限与持续判定另有专门测试。
+CFG = DictationConfig(wait_s=2.0, end_silence_s=1.0, max_s=10.0, move_radius=50.0,
+                      move_grace_s=0.0, move_hold_s=0.0)
 
 
 class ControllerTests(unittest.TestCase):
@@ -82,6 +85,55 @@ class ControllerTests(unittest.TestCase):
             DictationConfig(wait_s=0)
         with self.assertRaises(ValueError):
             DictationConfig(undo_s=0)
+        with self.assertRaises(ValueError):
+            DictationConfig(move_hold_s=-0.1)
+        DictationConfig(move_grace_s=0, move_hold_s=0)  # 这两项允许为 0
+
+    def test_head_move_is_ignored_during_the_grace_period(self):
+        c = DictationController(replace(CFG, move_grace_s=0.6))
+        c.start(0.0, (100, 100))
+        # 点击后的回弹：出界又回来，宽限期内不取消。
+        self.assertIsNone(c.update(0.2, (200, 100)))
+        self.assertIsNone(c.update(0.4, (110, 100)))
+        self.assertIsNone(c.update(0.7, (110, 100)))
+        # 宽限期内出界且到期时仍在界外：宽限一结束就取消。
+        c = DictationController(replace(CFG, move_grace_s=0.6))
+        c.start(0.0, (100, 100))
+        self.assertIsNone(c.update(0.3, (200, 100)))
+        self.assertEqual(c.update(0.6, (200, 100)), "head_moved_cancel")
+
+    def test_head_move_must_stay_outside_for_the_hold_time(self):
+        c = DictationController(replace(CFG, move_hold_s=0.25))
+        c.start(0.0, (100, 100))
+        self.assertIsNone(c.update(1.0, (200, 100)))   # 单帧抖动
+        self.assertIsNone(c.update(1.1, (100, 100)))
+        self.assertIsNone(c.update(1.2, (200, 100)))
+        self.assertIsNone(c.update(1.4, None))         # 跟踪丢失不累计
+        self.assertIsNone(c.update(1.5, (200, 100)))
+        self.assertIsNone(c.update(1.7, (200, 100)))
+        self.assertEqual(c.update(1.75, (200, 100)), "head_moved_cancel")
+
+    def test_restart_after_undo_is_anchored_to_the_segment(self):
+        self.c.start(0.0, (100, 100))
+        self.assertEqual(self.c.last_anchor, (100.0, 100.0))
+        self.c.request_stop("manual")
+        self.c.finish(1.0)
+        # 撤销按钮在下方 120：回看输入框、或停在两者之间都不算移动。
+        self.assertTrue(self.c.start(2.0, (100, 220), also=self.c.last_anchor))
+        self.assertEqual(self.c.last_anchor, (100.0, 100.0))  # 连续撤销仍以输入框为准
+        for point in ((100, 100), (100, 160), (140, 130), (100, 60)):
+            self.assertIsNone(self.c.update(2.5, point), point)
+        self.assertEqual(self.c.update(2.6, (100, 280)), "head_moved_cancel")
+        self.assertEqual(self.c.movement(2.6), {"move_px": 60.0, "max_move_px": 60.0, "outside_s": 0.0})
+
+    def test_movement_diagnostics(self):
+        c = DictationController(replace(CFG, move_hold_s=0.25))
+        c.start(0.0, (0, 0))
+        c.update(0.5, (30, 40))
+        c.update(1.0, (0, 60))
+        self.assertEqual(c.movement(1.1), {"move_px": 60.0, "max_move_px": 60.0, "outside_s": 0.1})
+        c.update(1.2, (0, 10))
+        self.assertEqual(c.movement(1.2), {"move_px": 10.0, "max_move_px": 60.0, "outside_s": 0.0})
 
     def test_undo_last_pops_phrases_newest_first(self):
         self.c.start(0.0, (0, 0))
@@ -326,6 +378,11 @@ class ListenerTests(unittest.TestCase):
         events += collect(listener)
         kinds = [e.kind for e in events]
         self.assertEqual([e.text for e in events if e.kind == "text"], ["1024个采样。", "1024个采样。"])
+        self.assertEqual(kinds[0], "audio_ready")
+        self.assertEqual(set(events[0].info), {"open_s", "first_audio_s"})
+        texts = [e for e in events if e.kind == "text"]
+        self.assertEqual(texts[0].info["segment_s"], 0.064)  # 1024 / 16000
+        self.assertGreaterEqual(texts[0].info["asr_s"], 0.0)
         self.assertEqual(kinds[-1], "stopped")
         self.assertEqual(kinds.count("speech_start"), kinds.count("speech_end"))
         self.assertTrue(stream.closed.is_set())
@@ -346,8 +403,19 @@ class ListenerTests(unittest.TestCase):
             listener = Listener(FakeRecognizer(), _open_stream=FakeStream([np.zeros(1024, np.float32)] * 4))
             listener.start()
             events = collect(listener)
-        self.assertEqual([(e.kind, e.detail) for e in events],
+        self.assertEqual([(e.kind, e.detail) for e in events if e.kind != "audio_ready"],
                          [("error", "microphone_silent"), ("stopped", "")])
+
+    def test_empty_recognition_is_still_reported_for_diagnostics(self):
+        recognizer = FakeRecognizer()
+        recognizer.transcribe = lambda samples: ""
+        listener = Listener(recognizer, _open_stream=FakeStream([np.full(1024, 0.1, np.float32),
+                                                                 np.zeros(1024, np.float32)]))
+        listener.start()
+        events = collect(listener, until="text")
+        listener.stop()
+        text = [e for e in events if e.kind == "text"]
+        self.assertEqual([(e.text, e.info["segment_s"]) for e in text], [("", 0.064)])
 
     def test_open_failure_is_an_event_not_a_crash(self):
         def broken(callback):
@@ -470,8 +538,8 @@ class FakeListener:
         self.events.put(SpeechEvent("stopped", time.monotonic()))
 
     def say(self, *events):
-        for kind, text in events:
-            self.events.put(SpeechEvent(kind, time.monotonic(), text))
+        for kind, text, *info in events:
+            self.events.put(SpeechEvent(kind, time.monotonic(), text, info=info[0] if info else None))
 
     def poll(self):
         out = []
@@ -500,7 +568,7 @@ class RecordingLog:
 
 
 class EngineDictationTests(unittest.TestCase):
-    def make_session(self, focus, undo_s=8.0, mode="dwell", dwell="0.15", hover=None):
+    def make_session(self, focus, undo_s=8.0, mode="dwell", dwell="0.15", hover=None, wait_s=1.0):
         args, cfg = app.arguments(["--no-log", "--mode", mode, "--dwell", dwell,
                                    "--mouth-open", "0.5", "--mouth-close", "0.2"])
         args.control = True  # 只在测试里组合：假摄像头 + 假鼠标
@@ -508,7 +576,7 @@ class EngineDictationTests(unittest.TestCase):
         session.camera, session.tracker, session.mapper = FakeCamera(), FakeTracker(), FakeMapper()
         session.mouse, session.logger = FakeMouse(), RecordingLog()
         session.bounds = (0, 0, 1440, 900)
-        session.dictation = DictationController(DictationConfig(wait_s=1.0, end_silence_s=0.3, move_radius=50,
+        session.dictation = DictationController(DictationConfig(wait_s=wait_s, end_silence_s=0.3, move_radius=50,
                                                                 undo_s=undo_s))
         session.listener = FakeListener()
         session.focus_watcher = FakeWatcher(focus, hover)
@@ -563,6 +631,30 @@ class EngineDictationTests(unittest.TestCase):
         self.assertEqual(s.listener.calls, ["start", "discard"])
         self.assertEqual(s.mouse.typed, [])
         self.assertEqual(dict(s.logger.events)["dictation_end"]["reason"], "head_moved_cancel")
+        stop = dict(s.logger.events)["dictation_stop"]
+        self.assertEqual(stop["reason"], "head_moved_cancel")
+        self.assertGreater(stop["max_move_px"], 50)
+        self.assertGreaterEqual(stop["outside_s"], 0.25)  # 默认需持续出界 0.25 秒
+
+    def test_timing_diagnostics_are_logged_without_text(self):
+        s = self.make_session(FocusResult("text", "AXTextField"))
+        self.assertTrue(wait_for(lambda: self.state() == "DICTATION_WAIT"))
+        s.listener.say(("audio_ready", "", {"open_s": 0.12, "first_audio_s": 0.19}),
+                       ("speech_start", ""),
+                       ("text", "", {"segment_s": 0.4, "asr_s": 0.02}),
+                       ("text", "好的。", {"segment_s": 0.9, "asr_s": 0.05}),
+                       ("speech_end", ""))
+        self.assertTrue(wait_for(lambda: "dictation_end" in s.logger.kinds()))
+        events = s.logger.events
+        ready = dict(events)["dictation_mic_ready"]
+        self.assertEqual((ready["open_s"], ready["first_audio_s"]), (0.12, 0.19))
+        self.assertGreaterEqual(ready["latency_s"], 0)
+        self.assertEqual([d for k, d in events if k == "speech_segment"],
+                         [{"chars": 0, "segment_s": 0.4, "asr_s": 0.02},
+                          {"chars": 3, "segment_s": 0.9, "asr_s": 0.05}])
+        self.assertEqual([d["active"] for k, d in events if k == "speech"], [True, False])
+        self.assertEqual(s.mouse.typed, ["好的。"])  # 空识别结果不输出
+        self.assertNotIn("好的", repr(events))
 
     def test_password_field_does_not_start_dictation(self):
         s = self.make_session(FocusResult("secure", "AXTextField", "AXSecureTextField"))
@@ -612,7 +704,7 @@ class EngineDictationTests(unittest.TestCase):
         self.assertEqual(s.listener.calls, ["start", "stop"])
 
     def test_undo_restarts_dictation_while_field_keeps_focus(self):
-        s = self.make_session(FocusResult("text", "AXTextField"))
+        s = self.make_session(FocusResult("text", "AXTextField"), wait_s=3.0)
         self.finish_session(s, "你好，", "世界。")
         self.assertTrue(wait_for(lambda: (s.snapshot()["dictation"] or {}).get("undo")))
         s.mapper.point = tuple(s.snapshot()["dictation"]["undo"]["point"])
@@ -621,6 +713,10 @@ class EngineDictationTests(unittest.TestCase):
                          ["chrome_text_field", "after_undo"])
         self.assertEqual(len(s.mouse.clicks), 1)  # 重新待听不发真实点击，光标留在原处
         self.assertTrue(wait_for(lambda: "已撤销 6 字，请重新说" in s.snapshot()["message"]))
+        self.assertEqual(self.state(), "DICTATION_WAIT")
+        # 从撤销按钮回看输入框（原听写起点）不算移动头部。
+        s.mapper.point = (400.0, 400.0)
+        time.sleep(0.9)  # 超过默认宽限期 + 持续判定
         self.assertEqual(self.state(), "DICTATION_WAIT")
         s.listener.say(("speech_start", ""), ("text", "你好。"), ("speech_end", ""))
         self.assertTrue(wait_for(lambda: s.mouse.typed[-1] == "你好。"))

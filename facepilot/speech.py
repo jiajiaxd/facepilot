@@ -16,7 +16,7 @@ from pathlib import Path
 import queue
 import threading
 import time
-from typing import Optional
+from typing import Any, Mapping, Optional
 
 import numpy as np
 
@@ -33,11 +33,19 @@ SILENT_MIC_S = 1.5
 
 @dataclass(frozen=True)
 class SpeechEvent:
-    """``kind``: speech_start, speech_end, text, stopped, or error."""
+    """``kind``: audio_ready, speech_start, speech_end, text, stopped, or error.
+
+    ``info`` carries timing diagnostics (never audio or text): for
+    ``audio_ready`` ``open_s`` (opening the input stream) and ``first_audio_s``
+    (session start to the first audio block); for ``text`` ``segment_s`` (the
+    phrase's audio length) and ``asr_s`` (recognition time). A phrase recognized
+    as nothing still produces a ``text`` event, with empty ``text``.
+    """
     kind: str
     time: float
     text: str = ""
     detail: str = ""
+    info: Optional[Mapping[str, Any]] = None
 
 
 def missing_model_files(model_dir: Path) -> list[str]:
@@ -139,8 +147,8 @@ class Listener:
             except queue.Empty:
                 return out
 
-    def _emit(self, kind: str, text: str = "", detail: str = "") -> None:
-        self._events.put(SpeechEvent(kind, self._clock(), text, detail))
+    def _emit(self, kind: str, text: str = "", detail: str = "", info=None) -> None:
+        self._events.put(SpeechEvent(kind, self._clock(), text, detail, info))
 
     def _session(self) -> None:
         audio: queue.SimpleQueue = queue.SimpleQueue()
@@ -155,7 +163,9 @@ class Listener:
             pending = np.zeros(0, dtype=np.float32)
             started = self._clock()
             peak = 0.0
+            first_audio = False
             with self._open_stream(callback):
+                opened = self._clock()
                 while not self._stop.is_set():
                     if peak == 0.0 and self._clock() - started >= SILENT_MIC_S:
                         self._emit("error", detail="microphone_silent")
@@ -165,6 +175,11 @@ class Listener:
                         block = audio.get(timeout=0.05)
                     except queue.Empty:
                         continue
+                    if not first_audio:
+                        first_audio = True
+                        now = self._clock()
+                        self._emit("audio_ready", info={"open_s": round(opened - started, 3),
+                                                        "first_audio_s": round(now - started, 3)})
                     if block.size:
                         peak = max(peak, float(np.max(np.abs(block))))
                         rms = float(np.sqrt(np.mean(block * block)))
@@ -198,9 +213,10 @@ class Listener:
             vad.pop()
             if self._discard.is_set():
                 continue
+            began = self._clock()
             text = self._recognizer.transcribe(samples)
-            if text:
-                self._emit("text", text)
+            self._emit("text", text, info={"segment_s": round(samples.size / SAMPLE_RATE, 3),
+                                           "asr_s": round(self._clock() - began, 3)})
 
     def close(self) -> None:
         self.discard()
