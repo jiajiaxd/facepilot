@@ -6,6 +6,13 @@ heard) → FINISHING (microphone closing, last phrase being recognized) → IDLE
 - WAITING ends with ``no_speech`` after ``wait_s``, or ``head_moved_cancel`` when
   the live head pointer leaves ``move_radius`` around where dictation began.
   Both discard the session: nothing was meant to be typed.
+- A move only counts once the pointer has stayed outside the radius for
+  ``move_hold_s`` (a one-frame jitter is not a move), and not during the first
+  ``move_grace_s`` of a session: the head rebounds right after the mouth gesture
+  that clicked the field. A pointer still outside when the grace ends counts.
+- A session restarted after an undo (``start(..., also=...)``) is anchored to the
+  segment between the undo button and where the previous session began, so
+  looking back from the button to the text field is not a move.
 - LISTENING ends with ``silence`` once no speech has been detected for
   ``end_silence_s`` (on top of the VAD's own ~0.5 s phrase cut), ``head_moved``,
   or ``max_duration``. Text already spoken is still recognized and typed.
@@ -89,10 +96,15 @@ class DictationConfig:
     undo_s: float = 8.0           # how long the post-dictation undo button stays
     undo_radius: float = 48.0     # its hit radius, in pointer coordinates
     undo_offset: float = 120.0    # distance from the frozen pointer to its centre
+    move_grace_s: float = 0.6     # head moves are ignored this long after a session starts
+    move_hold_s: float = 0.25     # the pointer must stay outside move_radius this long
+
+    # These two may be zero (no grace / react on the first frame outside).
+    _MAY_BE_ZERO = ("move_grace_s", "move_hold_s")
 
     def __post_init__(self) -> None:
         for name, value in vars(self).items():
-            if not isfinite(value) or value <= 0:
+            if not isfinite(value) or value < 0 or (value == 0 and name not in self._MAY_BE_ZERO):
                 raise ValueError(f"{name} must be finite and positive")
 
 
@@ -101,10 +113,17 @@ class DictationController:
         self.config = config or DictationConfig()
         self.state = IDLE
         self.end_reason = ""
+        # Where the most recent session not started after an undo began; kept
+        # across sessions so a chain of undos stays anchored to the text field.
+        self.last_anchor: Optional[Point] = None
         self._reset()
 
     def _reset(self) -> None:
         self._anchor: Optional[Point] = None
+        self._also: Optional[Point] = None
+        self._outside_since: Optional[float] = None
+        self._move_px = 0.0
+        self._max_move_px = 0.0
         self._since: Optional[float] = None
         self._speaking = False
         self._last_voice: Optional[float] = None
@@ -117,14 +136,40 @@ class DictationController:
     def active(self) -> bool:
         return self.state != IDLE
 
-    def start(self, now: float, anchor: Point) -> bool:
+    def start(self, now: float, anchor: Point, also: Optional[Point] = None) -> bool:
+        """``also`` widens the still-region to the segment ``anchor``–``also``."""
         if self.state != IDLE:
             return False
         self._reset()
         self.state, self.end_reason = WAITING, ""
         self._anchor = (float(anchor[0]), float(anchor[1]))
+        if also is not None:
+            self._also = (float(also[0]), float(also[1]))
+        self.last_anchor = self._also or self._anchor
         self._since = now
         return True
+
+    @property
+    def started_at(self) -> Optional[float]:
+        return self._since
+
+    def _distance(self, point: Point) -> float:
+        """Distance from ``point`` to the anchor (or the anchor–also segment)."""
+        ax, ay = self._anchor
+        px, py = point[0] - ax, point[1] - ay
+        if self._also is not None:
+            sx, sy = self._also[0] - ax, self._also[1] - ay
+            length2 = sx * sx + sy * sy
+            if length2 > 0:
+                k = max(0.0, min(1.0, (px * sx + py * sy) / length2))
+                px, py = px - k * sx, py - k * sy
+        return hypot(px, py)
+
+    def movement(self, now: float) -> dict:
+        """Head-move diagnostics for the log, in pointer coordinates."""
+        return {"move_px": round(self._move_px, 1), "max_move_px": round(self._max_move_px, 1),
+                "outside_s": (round(now - self._outside_since, 3)
+                              if self._outside_since is not None else 0.0)}
 
     def speech(self, now: float, active: bool) -> None:
         """Feed VAD transitions (speech_start / speech_end)."""
@@ -172,8 +217,17 @@ class DictationController:
         if self.state not in (WAITING, LISTENING):
             return None
         c = self.config
-        moved = (point is not None and self._anchor is not None
-                 and hypot(point[0] - self._anchor[0], point[1] - self._anchor[1]) > c.move_radius)
+        outside = False
+        if point is not None and self._anchor is not None:
+            self._move_px = self._distance(point)
+            self._max_move_px = max(self._max_move_px, self._move_px)
+            outside = self._move_px > c.move_radius
+        if not outside:
+            self._outside_since = None
+        elif self._outside_since is None:
+            self._outside_since = now
+        moved = (outside and now - self._outside_since >= c.move_hold_s
+                 and now - self._since >= c.move_grace_s)
         reason = None
         if self.state == WAITING:
             if moved:

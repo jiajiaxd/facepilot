@@ -205,7 +205,9 @@ class Session:
             redo_chars = undone
             if undone:
                 notice_until = 0.0  # “已撤销”并入待听提示，不再盖住它
-            dictation.start(now, live_point)
+            # 撤销后重听：撤销按钮和原输入框之间都算“没动”，回看输入框不会取消。
+            also = dictation.last_anchor if source == "after_undo" else None
+            dictation.start(now, live_point, also)
             gate.reset()
             listener.start()
             dictation_text = ""
@@ -215,7 +217,7 @@ class Session:
         def stop_dictation(reason):
             if dictation is not None and dictation.request_stop(reason):
                 (listener.discard if dictation.discarding else listener.stop)()
-                logger.write("dictation_stop", reason=reason)
+                logger.write("dictation_stop", reason=reason, **dictation.movement(time.monotonic()))
 
         def withdraw_undo(reason):
             nonlocal undo
@@ -363,14 +365,26 @@ class Session:
             # ---- 语音输入事件：识别结果、说话起止、麦克风结束 ----
             if listener is not None:
                 for event in listener.poll():
-                    if event.kind in ("speech_start", "speech_end"):
+                    if event.kind == "audio_ready":
+                        # 诊断：从开始待听到收到第一块音频（麦克风真正可用）用了多久。
+                        if dictation.active and dictation.started_at is not None:
+                            logger.write("dictation_mic_ready",
+                                         latency_s=round(event.time - dictation.started_at, 3),
+                                         **(event.info or {}))
+                    elif event.kind in ("speech_start", "speech_end"):
+                        if dictation.active:
+                            logger.write("speech", active=event.kind == "speech_start")
                         was = dictation.state
                         dictation.speech(event.time, event.kind == "speech_start")
                         if was == WAITING and dictation.state == LISTENING:
                             logger.write("dictation_listening")
                     elif event.kind == "text":
                         if dictation.active and not dictation.discarding:
-                            deliver(event.text)
+                            if event.info:
+                                # 只记时长和字数，不记文字内容。
+                                logger.write("speech_segment", chars=len(event.text), **event.info)
+                            if event.text:
+                                deliver(event.text)
                     elif event.kind == "error":
                         logger.write("dictation_error", detail=event.detail)
                         print(f"语音输入出错：{event.detail}", file=sys.stderr)
@@ -535,7 +549,7 @@ class Session:
                 reason = dictation.update(now, live_point)
                 if reason is not None:
                     (listener.discard if dictation.discarding else listener.stop)()
-                    logger.write("dictation_stop", reason=reason)
+                    logger.write("dictation_stop", reason=reason, **dictation.movement(now))
                 message = (notice if notice and now < notice_until else
                            texts.dictation_message(dictation.state,
                                                    dictation.wait_progress(now) * dictation.config.wait_s,
