@@ -47,6 +47,7 @@ def arguments(argv=None):
     p.add_argument("--action", choices=("left", "right", "double", "scroll-up", "scroll-down"), default="left",
                    help="系统模式下每次确认执行的动作")
     p.add_argument("--camera", type=int, default=0, help="摄像头编号")
+    p.add_argument("--no-record", action="store_true", help="关闭系统模式默认开启的摄像头录像")
     p.add_argument("--model", type=Path, default=ROOT / "models" / "face_landmarker.task", help="人脸模型路径")
     p.add_argument("--config", type=Path, help="JSON 配置文件，键名与 GateConfig 字段一致")
     p.add_argument("--profile", help="个人档案名：读取/保存 profiles/名称.json（张嘴阈值）")
@@ -64,8 +65,8 @@ def arguments(argv=None):
     p.add_argument("--target-radius", type=int, default=40, help="目标半径（靶场像素）")
     p.add_argument("--duration", type=float, default=60, help="无点击观察任务的有效时长（秒）")
     p.add_argument("--seed", type=int, default=7, help="随机种子；各方式使用相同的目标顺序")
-    p.add_argument("--log-dir", type=Path, default=ROOT / "logs", help="日志目录")
-    p.add_argument("--no-log", action="store_true", help="不写日志")
+    p.add_argument("--log-dir", type=Path, default=ROOT / "logs", help="事件日志和摄像头录像的目录")
+    p.add_argument("--no-log", action="store_true", help="不写事件日志")
     p.add_argument("--simulate", action="store_true", help="使用标注为模拟的合成信号，不用摄像头、不输出系统事件")
     p.add_argument("--headless", action="store_true", help="无窗口运行模拟")
     p.add_argument("--max-seconds", type=float, default=0, help="运行到指定的墙钟时长后自动停止")

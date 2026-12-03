@@ -1,6 +1,12 @@
 """Camera perception. Head landmarks are a control signal, NOT screen gaze."""
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 import math
+import os
+from pathlib import Path
+import sys
+import tempfile
 import threading
 import time
 
@@ -177,10 +183,77 @@ class HeadMapper:
                 min(y + h - 1, max(y, point[1])))
 
 
+class CameraRecording:
+    """Encode raw frames on a worker that can finish independently of capture."""
+
+    def __init__(self, directory, fps):
+        self._directory = Path(directory)
+        self._fps = fps
+        # Drop the oldest pending frame if encoding falls behind capture.
+        self._frames = deque(maxlen=30)
+        self._ready = threading.Condition()
+        self._closed = False
+        self._thread = threading.Thread(target=self._write, daemon=True, name="camera-recording")
+        self._thread.start()
+
+    def submit(self, frame):
+        with self._ready:
+            if not self._closed:
+                self._frames.append(frame)
+                self._ready.notify()
+
+    def _next_frame(self):
+        with self._ready:
+            self._ready.wait_for(lambda: self._frames or self._closed)
+            return self._frames.popleft() if self._frames else None
+
+    def _write(self):
+        try:
+            frame = self._next_frame()
+            if frame is not None:
+                self._save(frame)
+        except (OSError, RuntimeError, cv2.error) as exc:
+            print(f"摄像头录像失败：{exc}", file=sys.stderr)
+        finally:
+            with self._ready:
+                self._closed = True
+                self._frames.clear()
+
+    def _save(self, frame):
+        height, width = frame.shape[:2]
+        self._directory.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        fd, path = tempfile.mkstemp(prefix=f"camera_{stamp}_", suffix=".mp4", dir=self._directory)
+        os.close(fd)
+        writer = None
+        started = False
+        try:
+            writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), self._fps, (width, height))
+            if not writer.isOpened():
+                raise RuntimeError(f"无法打开 MP4 写入器（{path}）")
+            writer.write(frame)
+            started = True
+            print(f"摄像头录像：{path}", flush=True)
+            while (frame := self._next_frame()) is not None:
+                writer.write(frame)
+        finally:
+            try:
+                if writer is not None:
+                    writer.release()
+            finally:
+                if not started:
+                    Path(path).unlink(missing_ok=True)
+
+    def close(self):
+        with self._ready:
+            self._closed = True
+            self._ready.notify()
+        self._thread.join()
+
+
 class LatestCamera:
     """Continuously drain the camera so processing uses the newest available frame."""
-    def __init__(self, index=0, width=640, height=480):
-        import sys
+    def __init__(self, index=0, width=640, height=480, *, record_dir=None):
         backend = cv2.CAP_AVFOUNDATION if sys.platform == "darwin" else cv2.CAP_ANY
         self.capture = cv2.VideoCapture(index, backend)
         if not self.capture.isOpened():
@@ -188,13 +261,18 @@ class LatestCamera:
             raise RuntimeError("无法打开摄像头。请检查摄像头权限和 --camera 编号。")
         self.capture.set(cv2.CAP_PROP_FRAME_WIDTH, width)
         self.capture.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        self.capture.set(cv2.CAP_PROP_FPS, 30)
+        fps = 30
+        self.capture.set(cv2.CAP_PROP_FPS, fps)
         self.capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # Backend may ignore this hint.
         self.lock = threading.Lock()
         self.stop = threading.Event()
         self.frame = None
         self.seq = 0
         self.error = None
+        self.recording = None
+        if record_dir is not None:
+            reported_fps = self.capture.get(cv2.CAP_PROP_FPS)
+            self.recording = CameraRecording(record_dir, reported_fps if 0 < reported_fps < math.inf else fps)
         self.thread = threading.Thread(target=self._read, daemon=True, name="latest-camera")
         self.thread.start()
 
@@ -213,6 +291,8 @@ class LatestCamera:
                 with self.lock:
                     self.seq += 1
                     self.frame = (self.seq, now, frame)
+                if self.recording is not None:
+                    self.recording.submit(frame)
         except Exception as exc:
             self.error = str(exc)
         finally:
@@ -224,6 +304,10 @@ class LatestCamera:
 
     def close(self):
         self.stop.set()
-        self.thread.join(timeout=1.0)
+        try:
+            self.thread.join(timeout=1.0)
+        finally:
+            if self.recording is not None:
+                self.recording.close()
         if self.thread.is_alive():
             raise RuntimeError("摄像头后端卡在 read()，无法确认已释放。请退出进程。")

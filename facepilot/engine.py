@@ -94,7 +94,8 @@ class Session:
             if not args.model.is_file():
                 raise RuntimeError("缺少模型文件。请运行：python scripts/download_model.py")
             self.tracker = FaceTracker(args.model)
-            self.camera = LatestCamera(args.camera)
+            record_dir = args.log_dir if args.control and not args.no_record else None
+            self.camera = LatestCamera(args.camera, record_dir=record_dir)
         else:
             self.gate.set_paused(False)
         if args.dictation:
