@@ -12,15 +12,17 @@ import threading
 import time
 
 from . import __version__
+from .blink import BlinkCalibrator
 from .dictation import (WAITING, LISTENING, FINISHING, DictationController, UndoOffer,
                         backspaces_for, is_delete_command)
+from .drag import BlinkDrag
 from .experiment import EventLog, Practice
 from .interaction import GateResult, IntentGate
 from .mouth_calibration import MouthCalibrator
 from . import texts
 
 CALIBRATION_DONE_HOLD_S = 1.5
-COMMANDS = ("toggle_pause", "recenter", "recalibrate_mouth", "dictate", "quit")
+COMMANDS = ("toggle_pause", "recenter", "recalibrate_mouth", "recalibrate_blink", "dictate", "quit")
 # GateResult.state shown while dictation owns the session (the gate is idle then).
 DICTATION_RESULT_STATES = {WAITING: "DICTATION_WAIT", LISTENING: "DICTATING", FINISHING: "DICTATION_FINISH"}
 NOTICE_S = 5.0
@@ -35,6 +37,7 @@ class Session:
         self.args, self.cfg = args, cfg
         self.practice = Practice(args.task, args.trials, args.target_radius, args.duration, args.seed)
         self.gate = IntentGate(cfg, paused=True)
+        self.drag = BlinkDrag(cfg) if args.control or args.task == "drag" else None
         self.bounds = Practice.AREA
         self.mouse = self.tracker = self.camera = self.logger = self.mapper = None
         # 语音输入（--dictation）：状态机、麦克风监听器、Chrome 输入框检测。
@@ -134,7 +137,7 @@ class Session:
         self._closed = True
         error_in_flight = sys.exc_info()[0] is not None
         cleanup_errors = []
-        # MacMouse 内部负责补发未完成的抬起事件；本原型不支持拖拽。
+        # MacMouse 内部负责补发未完成的抬起事件。
         # 先关麦克风和 Chrome 辅助功能（恢复改动过的属性），再关其他资源。
         for resource in (self.listener, self.focus_watcher, self.mouse, self.camera, self.tracker, self.logger):
             if resource:
@@ -158,6 +161,10 @@ class Session:
         cfg = self.cfg
         bounds = self.bounds
         camera, tracker, mouse = self.camera, self.tracker, self.mouse
+        drag = self.drag
+        virtual_drag = practice.task == "drag"
+        blink_cal = BlinkCalibrator(cfg.max_frame_gap_s) if virtual_drag and not args.simulate else None
+        mouse_region = getattr(mouse, "drag_region", None)
         stop = stop or threading.Event()
 
         start = previous = time.monotonic()
@@ -178,6 +185,7 @@ class Session:
         selection_id = 0
         # 张嘴校准完成后短暂禁止选择，让人注意到已完成，而不是继续做校准动作。
         start_after = None
+        blink_completed = False
         last_output = None
         takeover_since = None
         held_for_overlay = False
@@ -196,8 +204,34 @@ class Session:
         def dictating():
             return dictation is not None and dictation.active
 
+        def cancel_drag(reason):
+            if drag is None:
+                return
+            if drag.dragging:
+                if mouse:
+                    mouse.button_up()
+                else:
+                    practice.cancel_drag()
+                logger.write("os_drag_cancel" if mouse else "drag_cancel", reason=reason)
+            drag.reset()
+
+        def drag_region(point):
+            if virtual_drag:
+                return practice.drag_region(point)
+            point = HeadMapper.clamp_output(point, bounds)
+            if mouse_region and self.output_ready.is_set() and not (undo and undo.contains(point)):
+                return mouse_region(point)
+            return None
+
+        def update_intent(now, captured, point, signal):
+            if drag is not None:
+                return drag.update(now, captured, point, signal, gate, drag_region, virtual=virtual_drag)
+            return gate.update(now, point, signal.mouth)
+
         def start_dictation(now, source, undone=0):
             nonlocal dictation_text, redo_chars, notice_until
+            if drag is not None and drag.dragging:
+                return False
             if (dictation is None or dictation.active or live_point is None or gate.paused
                     or calibration is not None or start_after is not None or practice.done):
                 return False
@@ -208,6 +242,7 @@ class Session:
             # 撤销后重听：撤销按钮和原输入框之间都算“没动”，回看输入框不会取消。
             also = dictation.last_anchor if source == "after_undo" else None
             dictation.start(now, live_point, also)
+            cancel_drag("dictation")
             gate.reset()
             listener.start()
             dictation_text = ""
@@ -317,6 +352,7 @@ class Session:
             if mapper.neutral is not None:
                 mouth_cal.begin(mapper.closed_mouth)
             gate.set_paused(True)
+            cancel_drag("recalibration")
             logger.write("mouth_recalibration_requested")
             return 0.0
 
@@ -331,12 +367,14 @@ class Session:
                 if command == "quit":
                     quit_requested = True
                 elif command == "toggle_pause" and calibration is None and not practice.done:
+                    cancel_drag("keyboard_pause")
                     gate.set_paused(not gate.paused)
                     logger.write("pause" if gate.paused else "resume", reason="keyboard")
                     if gate.paused:
                         stop_dictation("paused")
                         withdraw_undo("paused")
                 elif command == "recenter" and not args.simulate:
+                    cancel_drag("recalibration")
                     stop_dictation("recalibration")
                     withdraw_undo("recalibration")
                     start_after = None
@@ -348,6 +386,14 @@ class Session:
                     stop_dictation("recalibration")
                     withdraw_undo("recalibration")
                     calibration = restart_mouth_calibration()
+                elif command == "recalibrate_blink" and drag is not None and not args.simulate and not practice.done:
+                    stop_dictation("recalibration")
+                    withdraw_undo("recalibration")
+                    cancel_drag("recalibration")
+                    blink_cal = BlinkCalibrator(cfg.max_frame_gap_s)
+                    start_after, calibration = None, 0.0
+                    gate.set_paused(True)
+                    logger.write("blink_calibration_started")
                 elif command == "dictate" and dictation is not None:
                     # 手动开始/结束（协助者用键盘测试）；结束时已说的话照常输出。
                     if dictation.active:
@@ -409,13 +455,20 @@ class Session:
             received_frame = False
             frame = None
             if args.simulate:
-                phase = wall % 5.0
+                phase = wall % (6.0 if virtual_drag else 5.0)
                 target = practice.target
                 blend = min(1.0, phase / 0.8)
                 live_point = (390 + blend * (target[0] - 390), 395 + blend * (target[1] - 395))
                 mouth = 0.85 if 2.1 <= phase <= 2.45 else 0.05
-                signal = FaceSignal(True, "Synthetic signals", mouth=mouth)
-                result = gate.update(now, live_point, mouth)
+                blink = 0.0
+                if virtual_drag:
+                    blink = .85 if any(t <= phase < t + .12 for t in (1.0, 1.3, 1.6)) else .03
+                    travel = min(1.0, max(0.0, (phase - 2.0) / 1.5))
+                    live_point = tuple(a + travel * (b - a) for a, b in zip(target, practice.destination))
+                    mouth = .85 if 4.2 <= phase < 4.5 else .05
+                    drag.last_point = live_point
+                signal = FaceSignal(True, "Synthetic signals", mouth=mouth, blink_left=blink, blink_right=blink)
+                result = update_intent(now, now, live_point, signal)
                 processed = True
                 received_frame = True
                 message = "模拟输入：只演示软件流程，不衡量摄像头识别精度。"
@@ -440,9 +493,9 @@ class Session:
                                 mouth_cal.begin(mapper.closed_mouth)
                                 calibration = 0.0
                             else:
-                                calibration = None
+                                calibration = 0.0 if blink_cal is not None else None
                                 # 靶场校准后直接开始；真实桌面需要明确的开始手势。
-                                gate.set_paused(args.control or practice.done)
+                                gate.set_paused(blink_cal is not None or args.control or practice.done)
                     elif signal.valid and mouth_cal is not None:
                         # 这里不更新状态机，因此不会产生点击或暂停。
                         thresholds = mouth_cal.update(now, signal.mouth)
@@ -451,7 +504,20 @@ class Session:
                         if thresholds is not None:
                             apply_mouth_thresholds(thresholds)
                             mouth_cal = None
+                            blink_completed = False
+                            calibration = 0.0 if blink_cal is not None else 1.0
+                            start_after = None if blink_cal is not None else now + CALIBRATION_DONE_HOLD_S
+                    elif signal.valid and blink_cal is not None:
+                        settings = blink_cal.update(captured, signal.blink_left, signal.blink_right)
+                        calibration = blink_cal.progress
+                        result = GateResult("PAUSED", result.point, calibration)
+                        if settings is not None:
+                            drag.blinks.settings = settings
+                            drag.reset()
+                            logger.write("blink_calibration_complete", **settings.as_record(), rounds=blink_cal.rounds)
+                            blink_cal = None
                             calibration = 1.0
+                            blink_completed = True
                             start_after = now + CALIBRATION_DONE_HOLD_S
                     elif signal.valid and start_after is not None:
                         result = GateResult("PAUSED", result.point, 1.0)
@@ -459,14 +525,19 @@ class Session:
                             start_after = calibration = None
                             gate.set_paused(args.control or practice.done)
                     elif signal.valid:
-                        live_point = mapper.map(signal.head, now)
+                        live_point = (drag.map_pointer(mapper, signal, now, result.point)
+                                      if drag is not None and not gate.paused and not dictating()
+                                      else mapper.map(signal.head, now))
                         if dictating():
                             # 说话会让下巴大幅运动：听写期间不更新状态机，指针冻结。
                             result = GateResult(DICTATION_RESULT_STATES[dictation.state], result.point,
                                                 dictation.wait_progress(now), reason="dictation")
                         else:
-                            result = gate.update(now, live_point, signal.mouth)
+                            result = update_intent(now, captured, live_point, signal)
                     else:
+                        cancel_drag("tracking_lost")
+                        if blink_cal is not None:
+                            blink_cal.interrupt()
                         live_point = None
                         if mapper.neutral is None:
                             mapper.reset()
@@ -476,6 +547,9 @@ class Session:
                             calibration = 0.0
                         result = gate.update(now, result.point, 0.0, valid=False)
                 elif item is None or now - item[1] > cfg.max_frame_gap_s:
+                    cancel_drag("tracking_lost")
+                    if blink_cal is not None:
+                        blink_cal.interrupt()
                     live_point = None
                     signal = FaceSignal(False, camera.error or "Waiting for fresh camera frame")
                     result = gate.update(now, result.point, 0.0, valid=False)
@@ -489,12 +563,16 @@ class Session:
                     processed = True
 
                 if start_after is not None:
-                    message = (f"张嘴校准完成：张开 {cfg.mouth_open:.2f}，闭合 {cfg.mouth_close:.2f}。"
+                    complete = ("三轮眨眼校准完成。" if blink_completed
+                                else f"张嘴校准完成：张开 {cfg.mouth_open:.2f}，闭合 {cfg.mouth_close:.2f}。")
+                    message = (complete +
                                f"请闭嘴，{max(0.0, start_after - now):.1f} 秒后开始。")
                 elif calibration is not None and mapper.neutral is not None and mouth_cal is not None:
                     done = len(mouth_cal.peaks)
                     message = (texts.MOUTH_ERRORS.get(mouth_cal.error, "") if mouth_cal.error and not done else
                                f"校准 2/2：像平时选择那样张嘴，再闭上（{done}/{mouth_cal.gestures}）。")
+                elif calibration is not None and mapper.neutral is not None and blink_cal is not None:
+                    message = blink_cal.message
                 elif calibration is not None:
                     step = " 1/2" if mouth_cal is not None else ""
                     message = f"校准{step}：保持头部不动、闭嘴 1.5 秒。"
@@ -525,6 +603,14 @@ class Session:
                 else:
                     message = ("转动头部瞄准。短暂张嘴后闭嘴即选择。" if args.mode == "mouth"
                                else "转动头部瞄准。让指针停稳，留意进度环。")
+
+            if drag is not None and not gate.paused and calibration is None and signal and signal.valid and not dictating():
+                if result.state == "DRAGGING":
+                    message = ("把圆形拖进虚线圈，短张嘴再闭嘴放下。" if virtual_drag
+                               else "拖拽中：短张嘴再闭嘴放下，长张嘴暂停并松开鼠标。")
+                elif virtual_drag or drag.blinks.count:
+                    region = "圆内" if virtual_drag else "同一个窗口内"
+                    message = f"在{region}连续眨眼三次抓取（{drag.blinks.count}/3）。"
 
             # 只裁剪输出坐标；状态机仍使用未裁剪的实时点，以便检测边缘移动并取消意图。
             result = replace(result, point=HeadMapper.clamp_output(result.point, bounds))
@@ -606,6 +692,7 @@ class Session:
                         output_allowed = False
                         takeover_since = now if takeover_since is None else takeover_since
                         # 判断是真正接管还是自身事件延迟送达期间，不覆盖外部移动。
+                        cancel_drag("external_pointer_move")
                         gate.reset()
                         result = GateResult("PAUSED", result.point, reason="checking_external_pointer")
                         if now - takeover_since > .18:
@@ -619,11 +706,44 @@ class Session:
                 if mouse and gate.paused:
                     last_output = None
                     takeover_since = None
+                if drag is not None and drag.dragging and (not output_allowed or dictating()):
+                    cancel_drag("output_unavailable")
                 if mouse and output_allowed and not gate.paused and valid and calibration is None and not dictating():
                     mouse.move(*result.point)
                     last_output = result.point
+                if virtual_drag and drag.dragging and valid:
+                    practice.move_drag(result.point)
 
                 for event in result.events:
+                    if event == "drag_cancel":
+                        cancel_drag(result.reason)
+                        continue
+                    if event in ("drag_start", "drag_drop"):
+                        if gate.paused or not output_allowed or not valid or calibration is not None or dictating():
+                            continue
+                        if event == "drag_start":
+                            if mouse and drag_region(result.point) == drag.pickup_region:
+                                mouse.button_down(*result.point)
+                                withdraw_undo("drag_start")
+                                focus_token = 0
+                                drag.dragging = True
+                                logger.write("os_drag_start", point=list(result.point))
+                            elif virtual_drag and practice.begin_drag(result.point):
+                                drag.dragging = True
+                                logger.write("drag_start", point=list(result.point), trial=practice.hits + 1)
+                            else:
+                                drag.reset()
+                        elif drag.dragging:
+                            if mouse:
+                                mouse.button_up()
+                                logger.write("os_drag_drop", point=list(result.point))
+                            else:
+                                data = practice.drop(result.point)
+                                logger.write("practice_drop", **data)
+                                selection_id += 1
+                                selection = {"id": selection_id, "point": data["point"], "hit": data["hit"]}
+                            drag.reset()
+                        continue
                     if event != "click":
                         logger.write(event, reason=result.reason)
                         continue
@@ -687,6 +807,7 @@ class Session:
                 break
             time.sleep(0.008 if not args.simulate else 0.015)
 
+        cancel_drag("quit")
         if dictating():
             stop_dictation("quit")
             logger.write("dictation_end", **dictation.finish(time.monotonic()))
@@ -700,6 +821,9 @@ class Session:
         state = build_snapshot(self.args, self.cfg, self.practice, result, signal, fps=fps,
                                calibration=calibration, message=message, bounds=self.bounds,
                                paused=self.gate.paused, selection=selection, dictation=dictation)
+        if self.drag is not None:
+            state["blink_count"] = self.drag.blinks.count
+            state["dragging"] = self.drag.dragging
         with self._lock:
             self._snapshot = state
             if frame is not None:
@@ -721,7 +845,7 @@ def build_snapshot(args, cfg, practice, result, signal, *, fps, calibration, mes
     if calibration is None and all(math.isfinite(v) for v in result.point):
         point = [round(result.point[0], 2), round(result.point[1], 2)]
     mouth = signal.mouth if signal is not None and math.isfinite(signal.mouth) else 0.0
-    return {
+    state = {
         "control": bool(args.control),
         "simulated": bool(args.simulate),
         "mode": args.mode,
@@ -729,7 +853,7 @@ def build_snapshot(args, cfg, practice, result, signal, *, fps, calibration, mes
         "action_label": texts.ACTIONS.get(args.action, args.action),
         "state": result.state,
         "label": label,
-        "emphasis": result.state in ("ARMED", "MOUTH_OPEN") and calibration is None,
+        "emphasis": result.state in ("ARMED", "MOUTH_OPEN", "DRAGGING") and calibration is None,
         "progress": round(calibration if calibration is not None else result.progress, 4),
         "calibration": calibration,
         "paused": bool(paused),
@@ -754,6 +878,10 @@ def build_snapshot(args, cfg, practice, result, signal, *, fps, calibration, mes
             "duration": practice.duration, "done": practice.done, "area": list(Practice.AREA),
         },
     }
+    if practice.task == "drag":
+        state["practice"].update(object=list(practice.drag_point), destination=list(practice.destination),
+                                 destination_radius=practice.destination_radius)
+    return state
 
 
 def dumps(state):

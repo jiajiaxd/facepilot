@@ -139,14 +139,15 @@
     if (live) {
       const x = s.point[0] - bx, y = s.point[1] - by;
       cursor.style.transform = `translate(${x}px, ${y}px)`;
-      const ring = ["DWELLING", "ARMED", "MOUTH_OPEN", "COOLDOWN", "DICTATION_WAIT"].includes(s.state);
+      const ring = ["DWELLING", "ARMED", "MOUTH_OPEN", "COOLDOWN", "DICTATION_WAIT", "DRAG_READY", "DRAGGING"].includes(s.state);
       arc.setAttribute("stroke-dasharray", `${ring ? Math.max(0.02, s.progress) * ARC : 0} ${ARC}`);
       cursor.classList.toggle("emph", s.emphasis);
       cursor.classList.toggle("armed", s.state === "ARMED");
       cursor.classList.toggle("dictating", dictating);
       // 指针停在 Chrome 输入框上：胶囊里加注“语音输入”，提示确认后会开始听写。
       const hover = !!d && !!d.hover && !dictating;
-      pill.textContent = hover ? `${s.label} · 语音输入` : s.label;
+      pill.textContent = s.state === "DRAG_READY" ? `${s.label} ${s.blink_count || 0}/3`
+        : (hover ? `${s.label} · 语音输入` : s.label);
       pill.hidden = s.state === "READY";
     }
 

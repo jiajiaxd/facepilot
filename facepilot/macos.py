@@ -22,6 +22,7 @@ from __future__ import annotations
 import ctypes
 import math
 import operator
+import os
 import sys
 import threading
 import time
@@ -46,6 +47,7 @@ class CGRect(ctypes.Structure):
 
 _K_CG_HID_EVENT_TAP = 0
 _K_CG_EVENT_MOUSE_MOVED = 5
+_K_CG_EVENT_LEFT_MOUSE_DRAGGED = 6
 _K_CG_MOUSE_EVENT_CLICK_STATE = 1
 _K_CG_SCROLL_EVENT_UNIT_LINE = 1
 _BUTTONS = {
@@ -125,8 +127,9 @@ class MacMouse:
         self._cg, self._ax, self._cf = _libraries
         self._lock = threading.RLock()
         self._closed = False
-        # Own this reference only if posting mouse-up failed. close() retries it.
+        # Own the preallocated mouse-up while a button is held or release needs a retry.
         self._pending_up: Any | None = None
+        self._dragging = False
         self._bind_functions()
         self._read_bounds()  # Validate the display without creating input events.
 
@@ -137,6 +140,7 @@ class MacMouse:
         _bind(self._cg, "CGDisplayBounds", [uint32], CGRect)
         _bind(self._cg, "CGEventCreate", [pointer], pointer)
         _bind(self._cg, "CGEventGetLocation", [pointer], CGPoint)
+        _bind(self._cg, "CGEventSetLocation", [pointer, CGPoint], None)
         _bind(
             self._cg, "CGEventCreateMouseEvent",
             [pointer, uint32, CGPoint, uint32], pointer,
@@ -213,7 +217,7 @@ class MacMouse:
         self._ensure_open()
         if not self._ax.AXIsProcessTrusted():
             raise PermissionError(_PERMISSION_MESSAGE)
-        if self._pending_up is not None:
+        if self._pending_up is not None and not self._dragging:
             event = self._pending_up
             self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, event)
             self._pending_up = None
@@ -236,13 +240,75 @@ class MacMouse:
         return event
 
     def move(self, x: float, y: float) -> None:
-        """Post one pointer move, clamped to the main display."""
+        """Move within the main display, preserving a held left button."""
         with self._lock:
             self._prepare_to_post()
-            event = self._mouse_event(_K_CG_EVENT_MOUSE_MOVED, self._point(x, y), 0)
+            point = self._point(x, y)
+            kind = _K_CG_EVENT_MOUSE_MOVED
+            if self._dragging:
+                kind = _K_CG_EVENT_LEFT_MOUSE_DRAGGED
+            event = self._mouse_event(kind, point, 0)
             try:
+                if self._dragging:
+                    self._cg.CGEventSetLocation(self._pending_up, point)
                 self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, event)
             finally:
+                self._cf.CFRelease(event)
+
+    def drag_region(self, point):
+        """Return the topmost normal window's identity at a global point."""
+        import Quartz
+
+        x, y = point
+        options = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
+        windows = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
+        for window in windows or ():
+            if window.get(Quartz.kCGWindowLayer) != 0 or not window.get(Quartz.kCGWindowAlpha):
+                continue
+            bounds = window.get(Quartz.kCGWindowBounds)
+            if not bounds:
+                continue
+            if (bounds["X"] <= x < bounds["X"] + bounds["Width"]
+                    and bounds["Y"] <= y < bounds["Y"] + bounds["Height"]):
+                pid = window.get(Quartz.kCGWindowOwnerPID)
+                number = window.get(Quartz.kCGWindowNumber)
+                return (pid, number) if pid and pid != os.getpid() and number else None
+        return None
+
+    def button_down(self, x: float, y: float) -> None:
+        """Begin a left drag with a release event allocated before pressing."""
+        with self._lock:
+            self._prepare_to_post()
+            if self._dragging:
+                return
+            point = self._point(x, y)
+            button, down_kind, up_kind = _BUTTONS["left"]
+            down = self._mouse_event(down_kind, point, button)
+            try:
+                up = self._mouse_event(up_kind, point, button)
+                self._pending_up = up
+                self._dragging = True
+                try:
+                    self._cg.CGEventSetIntegerValueField(down, _K_CG_MOUSE_EVENT_CLICK_STATE, 1)
+                    self._cg.CGEventSetIntegerValueField(up, _K_CG_MOUSE_EVENT_CLICK_STATE, 1)
+                    self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, down)
+                except BaseException:
+                    self.button_up()
+                    raise
+            finally:
+                self._cf.CFRelease(down)
+
+    def button_up(self) -> None:
+        """Release a drag even if permission changed. Keep failed events for retry."""
+        with self._lock:
+            self._ensure_open()
+            self._dragging = False
+            if self._pending_up is not None:
+                event = self._pending_up
+                self._cg.CGEventPost(_K_CG_HID_EVENT_TAP, event)
+                if not self._ax.AXIsProcessTrusted():
+                    raise PermissionError(_PERMISSION_MESSAGE)
+                self._pending_up = None
                 self._cf.CFRelease(event)
 
     def click(
@@ -265,6 +331,8 @@ class MacMouse:
         if count not in (1, 2):
             raise ValueError("count 必须是 1 或 2。")
         with self._lock:
+            if self._dragging:
+                self.button_up()
             self._prepare_to_post()
             point = self._point(x, y)
             button_id, down_kind, up_kind = _BUTTONS[button]

@@ -93,6 +93,8 @@ body {
 .arena .dot { fill: #dbe2dc; }
 .target .halo { fill: var(--teal-soft); }
 .target .disc { fill: var(--teal); }
+.target.dragging .disc { fill: #2563eb; }
+.drag-destination { fill: none; stroke: #2563eb; stroke-width: 2; stroke-dasharray: 8 6; }
 .target .num { fill: #fff; font: 700 26px var(--font); }
 .pointer line { stroke: var(--ink); stroke-width: 1.4; }
 .pointer .ring { fill: none; stroke: var(--ink); stroke-width: 2.4; }

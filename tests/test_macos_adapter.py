@@ -33,6 +33,7 @@ class FakeFrameworks:
             CGDisplayBounds=Function(lambda display: self.display),
             CGEventCreate=Function(lambda source: self.new_event("query")),
             CGEventGetLocation=Function(lambda event: CGPoint(125.5, 250.25)),
+            CGEventSetLocation=Function(self.set_location),
             CGEventCreateMouseEvent=Function(self.mouse_event),
             CGEventSetIntegerValueField=Function(self.set_field),
             CGEventPost=Function(self.post),
@@ -76,6 +77,9 @@ class FakeFrameworks:
     def set_field(self, event, field, value):
         self.events[event]["click_state"] = value
 
+    def set_location(self, event, point):
+        self.events[event].update(x=point.x, y=point.y)
+
     def post(self, tap, event):
         self.posted.append(dict(self.events[event]))
         if self.events[event]["kind"] == self.fail_post_type:
@@ -109,6 +113,25 @@ class MacMouseTests(unittest.TestCase):
         self.mouse.move(2000, -5)
         self.assertEqual(self.frameworks.posted[-1]["x"], 1339)
         self.assertEqual(self.frameworks.posted[-1]["y"], 20)
+
+    def test_held_drag_posts_dragged_events_and_releases_at_latest_position(self):
+        self.mouse.button_down(100, 200)
+        self.mouse.move(300, 400)
+        self.mouse.button_up()
+        self.mouse.button_up()
+        self.assertEqual([event["kind"] for event in self.frameworks.posted], [1, 6, 2])
+        self.assertEqual([(event["x"], event["y"]) for event in self.frameworks.posted],
+                         [(100, 200), (300, 400), (300, 400)])
+        self.assertEqual(len(self.frameworks.released), 3)
+
+    def test_close_retries_a_failed_drag_release(self):
+        self.mouse.button_down(100, 200)
+        self.frameworks.fail_post_type = 2
+        with self.assertRaisesRegex(RuntimeError, "simulated post failure"):
+            self.mouse.button_up()
+        self.mouse.close()
+        self.assertEqual([event["kind"] for event in self.frameworks.posted], [1, 2, 2])
+        self.assertEqual(len(self.frameworks.released), 2)
 
     def test_permission_denial_posts_nothing(self):
         self.frameworks.authorized = False

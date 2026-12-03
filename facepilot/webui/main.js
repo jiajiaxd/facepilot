@@ -11,6 +11,7 @@
     body: document.body,
     kind: $("tag-kind"), mode: $("tag-mode"),
     arena: $("arena"), grid: $("grid"), target: $("target"), ripples: $("ripples"),
+    dragDestination: $("drag-destination"),
     pointer: $("pointer"), stats: $("targets-stats"),
     viewTargets: $("view-targets"), viewIdle: $("view-idle"), viewControl: $("view-control"),
     idleTime: $("idle-time"), idleClicks: $("idle-clicks"), idleBar: $("idle-bar"),
@@ -57,7 +58,9 @@
       setText(el.camTitle, "无摄像头");
       setText(el.camSub, "合成信号");
     }
-    el.mode.textContent = `方式：${s.mode_label}`;
+    const drag = s.practice.task === "drag";
+    el.mode.textContent = drag ? "三连眨抓取 · 短张嘴放下" : `方式：${s.mode_label}`;
+    if (drag) setText($("arena-title"), "把圆形拖进虚线圈");
     el.viewTargets.hidden = s.control;
     el.viewIdle.hidden = s.control || s.practice.task !== "idle";
     el.viewControl.hidden = !s.control;
@@ -69,10 +72,12 @@
     el.hintSelect.textContent = s.mode === "dwell"
       ? `停稳 ${s.dwell_s} 秒：选择`
       : (s.mode === "mouth" ? "短暂张嘴再闭嘴：选择" : "停稳后短暂张嘴再闭嘴：选择");
+    if (drag) el.hintSelect.textContent = "在圆内连续眨眼三次：抓取";
     el.hintPause.textContent = `持续张嘴 ${s.pause_hold_s} 秒：暂停 / 恢复`;
     for (const button of document.querySelectorAll("[data-cmd=recenter],[data-cmd=recalibrate_mouth]")) {
       button.disabled = s.simulated;
     }
+    document.querySelector("[data-cmd=recalibrate_blink]").hidden = s.simulated || !(drag || s.control);
     const dict = s.dictation;
     el.dictPanel.hidden = el.dictButton.hidden = !dict;
     el.controlDict.hidden = !(dict && dict.auto);
@@ -81,10 +86,17 @@
   }
 
   function renderTarget(p) {
-    const show = p.task === "targets" && !p.done;
+    const show = ["targets", "drag"].includes(p.task) && !p.done;
+    const drag = show && p.task === "drag";
+    el.dragDestination.toggleAttribute("hidden", !drag);
     el.target.style.display = show ? "" : "none";
     if (!show) return;
-    const [x, y] = p.target;
+    if (drag) {
+      el.dragDestination.setAttribute("cx", p.destination[0]);
+      el.dragDestination.setAttribute("cy", p.destination[1]);
+      el.dragDestination.setAttribute("r", p.destination_radius);
+    }
+    const [x, y] = drag ? p.object : p.target;
     const halo = el.target.querySelector(".halo");
     const disc = el.target.querySelector(".disc");
     const num = el.target.querySelector(".num");
@@ -99,11 +111,12 @@
     el.pointer.style.display = show ? "" : "none";
     if (!show) return;
     el.pointer.setAttribute("transform", `translate(${s.point[0]} ${s.point[1]})`);
-    const ring = ["DWELLING", "ARMED", "MOUTH_OPEN"].includes(s.state);
+    const ring = ["DWELLING", "ARMED", "MOUTH_OPEN", "DRAG_READY", "DRAGGING"].includes(s.state);
     const arc = el.pointer.querySelector(".arc");
     const length = ring ? Math.max(0.02, s.progress) * ARC : 0;
     arc.setAttribute("stroke-dasharray", `${length} ${ARC}`);
     el.pointer.classList.toggle("emph", s.emphasis);
+    el.target.classList.toggle("dragging", !!s.dragging);
   }
 
   function renderSelection(s) {
@@ -122,8 +135,9 @@
 
   function renderPractice(s) {
     const p = s.practice;
-    if (p.task === "targets") {
-      setText(el.stats, `${p.hits}/${p.trials} 个目标 · 失误 ${p.misses} · 有效用时 ${fixed(p.elapsed, 1)} 秒`);
+    if (p.task === "targets" || p.task === "drag") {
+      const unit = p.task === "drag" ? "次拖拽" : "个目标";
+      setText(el.stats, `${p.hits}/${p.trials} ${unit} · 失误 ${p.misses} · 有效用时 ${fixed(p.elapsed, 1)} 秒`);
     } else {
       setText(el.idleTime, `${fixed(p.elapsed, 1)} / ${Math.round(p.duration)} 秒`);
       setText(el.idleClicks, String(p.clicks));
@@ -131,9 +145,9 @@
     }
     el.done.hidden = !(p.done && !s.control);
     if (p.done) {
-      setText(el.doneText, p.task === "targets"
-        ? `命中 ${p.hits}/${p.trials}，失误 ${p.misses}，有效用时 ${fixed(p.elapsed, 1)} 秒。按 Esc 结束本轮。`
-        : `观察结束：非预期选择 ${p.clicks} 次。按 Esc 结束本轮。`);
+      setText(el.doneText, p.task === "idle"
+        ? `观察结束：非预期选择 ${p.clicks} 次。按 Esc 结束本轮。`
+        : `${p.task === "drag" ? "完成拖拽" : "命中"} ${p.hits}/${p.trials}，失误 ${p.misses}，有效用时 ${fixed(p.elapsed, 1)} 秒。按 Esc 结束本轮。`);
     }
   }
 
@@ -213,7 +227,8 @@
   document.addEventListener("keydown", (event) => {
     if (event.metaKey || event.ctrlKey || event.altKey || event.repeat) return;
     const key = event.key.toLowerCase();
-    const map = { p: "toggle_pause", c: "recenter", m: "recalibrate_mouth", d: "dictate", q: "quit", escape: "quit" };
+    const map = { p: "toggle_pause", c: "recenter", m: "recalibrate_mouth", b: "recalibrate_blink",
+      d: "dictate", q: "quit", escape: "quit" };
     if (map[key]) { event.preventDefault(); send(map[key]); }
   });
 

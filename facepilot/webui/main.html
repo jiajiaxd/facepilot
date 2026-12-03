@@ -23,11 +23,12 @@
     <!-- 靶场：坐标单位与日志一致（练习画布像素） -->
     <div id="view-targets" class="view">
       <div class="panel-head">
-        <span class="eyebrow">选中青绿色目标</span>
+        <span id="arena-title" class="eyebrow">选中青绿色目标</span>
         <span id="targets-stats" class="stats"></span>
       </div>
       <svg id="arena" class="arena" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
         <g id="grid"></g>
+        <circle id="drag-destination" class="drag-destination" hidden></circle>
         <g id="target" class="target">
           <circle class="halo"></circle>
           <circle class="disc"></circle>
@@ -64,6 +65,7 @@
       <p>当前动作：<strong id="control-action" class="accent">左键单击</strong></p>
       <ul>
         <li id="control-pause-hint">持续张嘴 1.6 秒可暂停或恢复。</li>
+        <li>在同一个窗口内连续眨眼三次抓取，短张嘴再闭嘴放下。拖动窗口时，请对准标题栏或窗口原有的拖动区域。</li>
         <li>人脸跟踪丢失会立即暂停控制。</li>
         <li id="control-dict-hint" hidden>语音输入：点进 Chrome 输入框后直接说话，停顿约 2 秒自动结束；移动头部取消。单独说“删掉”撤销上一句；结束后指针下方的“撤销输入”可撤销整段。</li>
         <li>不做眼动估计，不保存摄像头画面。</li>
@@ -138,6 +140,7 @@
       <button type="button" data-cmd="toggle_pause"><kbd>P</kbd>暂停/恢复</button>
       <button type="button" data-cmd="recenter"><kbd>C</kbd>重设中立</button>
       <button type="button" data-cmd="recalibrate_mouth"><kbd>M</kbd>张嘴校准</button>
+      <button type="button" data-cmd="recalibrate_blink" hidden><kbd>B</kbd>眨眼校准</button>
       <button type="button" data-cmd="dictate" id="btn-dictate" hidden><kbd>D</kbd>语音输入</button>
       <button type="button" data-cmd="quit"><kbd>Esc</kbd>退出</button>
     </div>

@@ -42,7 +42,8 @@ def arguments(argv=None):
     p.add_argument("--version", action="version", version=__version__)
     p.add_argument("--control", action="store_true", help="控制真实的 macOS 鼠标；默认只运行虚拟靶场")
     p.add_argument("--mode", choices=("dual", "dwell", "mouth"), help="确认方式：停留+张嘴 / 仅停留 / 仅张嘴")
-    p.add_argument("--task", choices=("targets", "idle"), default="targets", help="靶场任务：点选目标 / 无点击观察")
+    p.add_argument("--task", choices=("targets", "drag", "idle"), default="targets",
+                   help="靶场任务：点选目标 / 拖拽训练 / 无点击观察")
     p.add_argument("--action", choices=("left", "right", "double", "scroll-up", "scroll-down"), default="left",
                    help="系统模式下每次确认执行的动作")
     p.add_argument("--camera", type=int, default=0, help="摄像头编号")
@@ -100,7 +101,7 @@ def arguments(argv=None):
     if args.headless and not args.simulate:
         p.error("--headless 只能与 --simulate 一起使用。")
     if args.control and args.task != "targets":
-        p.error("--task idle 是虚拟评估任务，请去掉 --control。")
+        p.error("--task drag/idle 是虚拟评估任务，请去掉 --control。")
     if not (0.1 <= args.gain <= 8 and 0 <= args.smoothing <= 1 and 0.1 <= args.precision_gain <= 1
             and args.trials > 0
             and 8 <= args.target_radius <= 80 and args.duration > 0 and args.max_seconds >= 0):
@@ -156,7 +157,8 @@ def preview_state(args, cfg):
     result = GateResult("ARMED", practice.target, 1)
     return build_snapshot(args, cfg, practice, result, FaceSignal(True, "Synthetic signals", mouth=.12),
                           fps=30, calibration=None, bounds=Practice.AREA, paused=False,
-                          message="模拟预览：停稳后张嘴再闭嘴即可选择。")
+                          message=("模拟预览：在圆内连续眨眼三次抓取。" if args.task == "drag"
+                                   else "模拟预览：停稳后张嘴再闭嘴即可选择。"))
 
 
 def render_preview(args, cfg):

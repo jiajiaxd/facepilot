@@ -14,6 +14,8 @@ class FaceSignal:
     reason: str
     head: tuple[float, float] = (0.5, 0.5)
     mouth: float = 0.0
+    blink_left: float = 0.0
+    blink_right: float = 0.0
 
 
 class FaceTracker:
@@ -55,7 +57,9 @@ class FaceTracker:
             return FaceSignal(False, "Non-finite face result")
         if width < 0.055 or not (0.04 < head[0] < 0.96 and 0.04 < head[1] < 0.96):
             return FaceSignal(False, "Face too small or near camera edge")
-        return FaceSignal(True, "Tracking", head, mouth)
+        blink_left = scores.get("eyeBlinkLeft", float("nan"))
+        blink_right = scores.get("eyeBlinkRight", float("nan"))
+        return FaceSignal(True, "Tracking", head, mouth, blink_left, blink_right)
 
     def close(self):
         self.detector.close()
