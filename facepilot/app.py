@@ -122,6 +122,8 @@ def arguments(argv=None):
                 source = "profile"
     args.mode = args.mode or cfg.get("mode", "dual")
     cfg["mode"] = args.mode
+    if args.mode == "dwell" and "dwell_s" not in cfg and args.dwell is None:
+        cfg["dwell_s"] = 0.8
     for arg, field in ((args.dwell, "dwell_s"), (args.mouth_open, "mouth_open"), (args.mouth_close, "mouth_close")):
         if arg is not None:
             cfg[field] = arg

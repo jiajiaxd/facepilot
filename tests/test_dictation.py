@@ -18,9 +18,9 @@ from facepilot.engine import Session
 from facepilot.speech import Listener, SpeechEvent
 from facepilot.vision import FaceSignal
 
-# 无宽限期、出界一帧即算移动：基本状态机测试用。宽限与持续判定另有专门测试。
+# 无宽限期、出界一帧即算移动：基本状态机测试用。宽限、持续判定与听写宽半径另有专门测试。
 CFG = DictationConfig(wait_s=2.0, end_silence_s=1.0, max_s=10.0, move_radius=50.0,
-                      move_grace_s=0.0, move_hold_s=0.0)
+                      move_grace_s=0.0, move_hold_s=0.0, listening_move_radius=50.0)
 
 
 class ControllerTests(unittest.TestCase):
@@ -65,6 +65,18 @@ class ControllerTests(unittest.TestCase):
         self.c.speech(0.2, True)
         self.assertEqual(self.c.update(1.0, (0, 60)), "head_moved")
         self.assertFalse(self.c.discarding)
+
+    def test_listening_uses_wider_move_radius_than_waiting(self):
+        c = DictationController(DictationConfig(move_radius=130.0, move_grace_s=0.0, move_hold_s=0.0))
+        c.start(0.0, (0, 0))
+        # WAITING cancels past 130 px.
+        self.assertEqual(c.update(0.5, (0, 150)), "head_moved_cancel")
+        c.finish(0.6)
+        # LISTENING tolerates moderate nods/glances (e.g. 180 px < 240.5 px) and ends past it.
+        c.start(1.0, (0, 0))
+        c.speech(1.2, True)
+        self.assertIsNone(c.update(1.5, (0, 180)))
+        self.assertEqual(c.update(1.6, (0, 250)), "head_moved")
 
     def test_max_duration(self):
         self.c.start(0.0, (0, 0))
@@ -286,6 +298,17 @@ class FocusWatcherTests(unittest.TestCase):
             watcher.request(2)
             results = wait_for(watcher.poll)
             self.assertEqual([token for token, _ in results], [2])
+        finally:
+            watcher.close()
+
+    def test_extended_request_waits_past_default_give_up(self):
+        # 5 unavailable checks take ~0.10 s (> give_up_s=0.04 s, < extended_give_up_s=0.4 s).
+        focus = ScriptedFocus([FocusResult("unavailable")] * 4 + [FocusResult("text", "AXTextField")])
+        watcher = FocusWatcher(focus, delay_s=0.01, retry_s=0.02, give_up_s=0.04, extended_give_up_s=0.4)
+        try:
+            watcher.request(9, extended=True)
+            results = wait_for(watcher.poll)
+            self.assertEqual(results, [(9, FocusResult("text", "AXTextField"))])
         finally:
             watcher.close()
 
@@ -786,6 +809,22 @@ class EngineDictationTests(unittest.TestCase):
         self.assertEqual(s.listener.calls, ["start", "discard"])
         self.assertEqual(dict(s.logger.events)["dictation_end"]["reason"], "paused")
         self.assertEqual(s.mouse.typed, [])
+
+    def test_hover_editable_click_with_unavailable_focus_shows_retry_hint(self):
+        s = self.make_session(FocusResult("unavailable", "AXWebArea"), mode="dwell", dwell="0.25",
+                              hover=FocusResult("text", "AXTextField"))
+        self.assertTrue(wait_for(lambda: "focus_check" in s.logger.kinds()))
+        self.assertTrue(wait_for(lambda: "输入框尚未就绪" in (s.snapshot() or {}).get("message", "")))
+
+    def test_control_session_summary_records_active_time_and_clicks(self):
+        s = self.make_session(FocusResult("other", "AXButton"), mode="dwell", dwell="0.15")
+        self.assertTrue(wait_for(lambda: len(s.mouse.clicks) >= 1))
+        time.sleep(0.15)
+        self.stop()
+        self.assertEqual(s.summary["task"], "control")
+        self.assertTrue(s.summary["completed"])
+        self.assertGreater(s.summary["active_seconds"], 0.0)
+        self.assertGreaterEqual(s.summary["clicks"], 1)
 
 
 class CliTests(unittest.TestCase):

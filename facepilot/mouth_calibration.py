@@ -14,10 +14,11 @@ import math
 from typing import Optional, Sequence, Tuple
 
 # Where each threshold sits within the gap between the closed baseline (P95)
-# and the smallest calibration peak. Opening at 60% leaves margin below a
-# weaker-than-usual selection; releasing at 25% stays above closed-mouth noise.
-OPEN_FRACTION = 0.60
-CLOSE_FRACTION = 0.25
+# and the smallest calibration peak. Opening at 50% keeps everyday light clicks
+# comfortably reachable even if calibration opens wider; releasing at 30% stays
+# above closed-mouth noise while making relaxed closure rearm reliably.
+OPEN_FRACTION = 0.50
+CLOSE_FRACTION = 0.30
 MIN_GAP = 0.12            # Below this, closed and open are not reliably distinct.
 OPEN_LIMITS = (0.15, 0.70)
 PEAK_MARGIN = 0.03        # The opening threshold must stay this far below every peak.

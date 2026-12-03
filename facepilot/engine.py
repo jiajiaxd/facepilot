@@ -29,7 +29,46 @@ NOTICE_S = 5.0
 HINT_S = 2.5        # 听写中“已删除上一句”这类短提示
 HOVER_FRESH_S = 0.6  # 指针下方输入框的命中结果多久内有效
 HOVER_STATES = {("DWELLING", "keep_pointer_still"), ("ARMED", "open_then_close_to_click"),
-                ("WAIT_EXIT", "move_outside_previous_dwell_region")}
+                ("WAIT_EXIT", "move_outside_previous_dwell_region"),
+                ("WAIT_EXIT", "idle_after_expire")}
+# 单帧多人误检/瞬时丢脸的防抖宽限：必须小于 GateConfig.max_frame_gap_s（0.35 秒），
+# 宽限期内冻结输出且不推进点击，超时则立即 fail-closed 暂停。
+TRANSIENT_LOSS_REASONS = frozenset({"Multiple faces", "No face"})
+TRACKING_GLITCH_GRACE_S = 0.22
+
+
+class TrackingGuard:
+    """瞬时丢脸/多人误检的短时防抖（宽限期内冻结输出，超时仍 fail-closed 暂停）。"""
+
+    def __init__(self, grace_s: float = TRACKING_GLITCH_GRACE_S):
+        self.grace_s = float(grace_s)
+        self._since = None
+        self._reason = ""
+
+    def reset(self) -> None:
+        self._since = None
+        self._reason = ""
+
+    def on_valid(self, now: float):
+        if self._since is None:
+            return None
+        record = {"reason": self._reason, "duration_s": round(max(0.0, now - self._since), 3)}
+        self.reset()
+        return record
+
+    def should_hold(self, now: float, reason: str, *, active: bool) -> bool:
+        if not active or self.grace_s <= 0 or reason not in TRANSIENT_LOSS_REASONS:
+            self.reset()
+            return False
+        if self._since is None:
+            self._since = now
+            self._reason = reason
+            return True
+        self._reason = reason
+        if now - self._since < self.grace_s:
+            return True
+        self.reset()
+        return False
 
 
 class Session:
@@ -106,7 +145,8 @@ class Session:
                 from .chrome_focus import ChromeFocus, FocusWatcher
                 self.focus_watcher = FocusWatcher(ChromeFocus())
 
-        self.logger = EventLog(args.log_dir, {"version": __version__, "mode": args.mode, "task": args.task,
+        self.logger = EventLog(args.log_dir, {"version": __version__, "mode": args.mode,
+            "task": "control" if args.control else args.task,
             "simulated": args.simulate, "control": args.control, "config": asdict(cfg),
             "action": args.action, "gain": args.gain, "smoothing_s": args.smoothing,
             "precision_gain": args.precision_gain,
@@ -196,11 +236,15 @@ class Session:
         focus_token = 0            # 只接受最近一次点击（或撤销）的输入框检测结果
         focus_source = "chrome_text_field"
         focus_undone = 0           # 撤销后重新检测焦点时，刚撤销的字数
+        focus_was_hover_editable = False
         redo_chars = 0             # 本次待听是撤销 N 字后自动开始的
         hover_editable = False     # 指针正停在 Chrome 输入框上（只用于提示）
         dictation_text = ""        # 最近识别的文字，只给界面显示，不写日志
         undo = None                # 听写结束后的“撤销输入”虚拟按钮（UndoOffer）
         notice, notice_until = "", 0.0
+        tracking_guard = TrackingGuard()
+        control_active_s = 0.0
+        control_clicks = 0
 
         def dictating():
             return dictation is not None and dictation.active
@@ -369,6 +413,7 @@ class Session:
                     quit_requested = True
                 elif command == "toggle_pause" and calibration is None and not practice.done:
                     cancel_drag("keyboard_pause")
+                    tracking_guard.reset()
                     gate.set_paused(not gate.paused)
                     logger.write("pause" if gate.paused else "resume", reason="keyboard")
                     if gate.paused:
@@ -376,6 +421,7 @@ class Session:
                         withdraw_undo("paused")
                 elif command == "recenter" and not args.simulate:
                     cancel_drag("recalibration")
+                    tracking_guard.reset()
                     stop_dictation("recalibration")
                     withdraw_undo("recalibration")
                     start_after = None
@@ -384,6 +430,7 @@ class Session:
                     calibration = 0.0
                     logger.write("recalibration_requested")
                 elif command == "recalibrate_mouth" and not args.simulate:
+                    tracking_guard.reset()
                     stop_dictation("recalibration")
                     withdraw_undo("recalibration")
                     calibration = restart_mouth_calibration()
@@ -450,10 +497,15 @@ class Session:
             if watcher is not None:
                 for token, focus in watcher.poll():
                     logger.write("focus_check", **focus.as_record())
-                    if token == focus_token and focus.editable:
-                        start_dictation(now, focus_source, undone=focus_undone)
+                    if token == focus_token:
+                        if focus.editable:
+                            start_dictation(now, focus_source, undone=focus_undone)
+                        elif focus_was_hover_editable and focus.kind == "unavailable":
+                            notice, notice_until = texts.FOCUS_RETRY_HINT, now + HINT_S
+                        focus_was_hover_editable = False
             processed = False
             received_frame = False
+            holding_glitch = False
             frame = None
             if args.simulate:
                 phase = wall % (6.0 if virtual_drag else 5.0)
@@ -485,6 +537,7 @@ class Session:
                     processed = True
                     received_frame = True
                     if signal.valid and mapper.neutral is None:
+                        tracking_guard.reset()
                         calibration = mapper.calibrate(signal.head, now, signal.mouth, cfg.mouth_close)
                         result = GateResult("PAUSED", result.point, calibration)
                         if mapper.neutral is not None:
@@ -498,6 +551,7 @@ class Session:
                                 # 靶场校准后直接开始；真实桌面需要明确的开始手势。
                                 gate.set_paused(blink_cal is not None or args.control or practice.done)
                     elif signal.valid and mouth_cal is not None:
+                        tracking_guard.reset()
                         # 这里不更新状态机，因此不会产生点击或暂停。
                         thresholds = mouth_cal.update(now, signal.mouth)
                         calibration = mouth_cal.progress
@@ -521,11 +575,15 @@ class Session:
                             blink_completed = True
                             start_after = now + CALIBRATION_DONE_HOLD_S
                     elif signal.valid and start_after is not None:
+                        tracking_guard.reset()
                         result = GateResult("PAUSED", result.point, 1.0)
                         if now >= start_after:
                             start_after = calibration = None
                             gate.set_paused(args.control or practice.done)
                     elif signal.valid:
+                        glitch = tracking_guard.on_valid(now)
+                        if glitch is not None:
+                            logger.write("tracking_glitch_recovered", **glitch)
                         live_point = (drag.map_pointer(mapper, signal, now, result.point)
                                       if drag is not None and not gate.paused and not dictating()
                                       else mapper.map(signal.head, now))
@@ -540,17 +598,24 @@ class Session:
                         if blink_cal is not None:
                             blink_cal.interrupt()
                         live_point = None
-                        if mapper.neutral is None:
-                            mapper.reset()
-                            calibration = 0.0
-                        elif mouth_cal is not None:
-                            mouth_cal.restart()
-                            calibration = 0.0
-                        result = gate.update(now, result.point, 0.0, valid=False)
+                        can_debounce = (not gate.paused and calibration is None and start_after is None
+                                        and not dictating() and not practice.done)
+                        if tracking_guard.should_hold(now, signal.reason, active=can_debounce):
+                            holding_glitch = True
+                            result = replace(result, events=(), records=())
+                        else:
+                            if mapper.neutral is None:
+                                mapper.reset()
+                                calibration = 0.0
+                            elif mouth_cal is not None:
+                                mouth_cal.restart()
+                                calibration = 0.0
+                            result = gate.update(now, result.point, 0.0, valid=False)
                 elif item is None or now - item[1] > cfg.max_frame_gap_s:
                     cancel_drag("tracking_lost")
                     if blink_cal is not None:
                         blink_cal.interrupt()
+                    tracking_guard.reset()
                     live_point = None
                     signal = FaceSignal(False, camera.error or "Waiting for fresh camera frame")
                     result = gate.update(now, result.point, 0.0, valid=False)
@@ -571,33 +636,42 @@ class Session:
                 elif calibration is not None and mapper.neutral is not None and mouth_cal is not None:
                     done = len(mouth_cal.peaks)
                     message = (texts.MOUTH_ERRORS.get(mouth_cal.error, "") if mouth_cal.error and not done else
-                               f"张嘴校准：像平时选择那样张嘴，再闭上（{done}/{mouth_cal.gestures}）。")
+                               f"张嘴校准：像平时轻松确认那样张嘴再闭上，不必用力张大（{done}/{mouth_cal.gestures}）。")
                 elif calibration is not None and mapper.neutral is not None and blink_cal is not None:
                     message = blink_cal.message
                 elif calibration is not None:
                     message = "中立头姿校准：保持头部不动、闭嘴 1.5 秒。"
+                elif holding_glitch and signal is not None:
+                    reason = texts.face_reason(signal.reason)
+                    message = f"{reason}（短暂中断，指针已冻结，恢复后自动继续）。"
                 elif signal is not None and not signal.valid:
                     reason = texts.face_reason(signal.reason)
                     message = (f"{reason}。控制已暂停。" if camera.error else
                                f"{reason}。已暂停：恢复跟踪后，先闭嘴，再长张嘴继续。")
                 elif gate.paused:
-                    message = (f"继续张嘴，满 {cfg.pause_hold_s:g} 秒即恢复。"
-                               if result.reason == "keep_holding_to_resume" else
-                               f"已暂停：先闭嘴，再持续张嘴 {cfg.pause_hold_s:g} 秒恢复。")
+                    if gate.close_alert:
+                        message = "未先闭嘴复位，这次张嘴不计数：请先完全闭嘴片刻，再重新长张嘴恢复！"
+                    elif result.reason == "keep_holding_to_resume":
+                        message = f"继续张嘴，满 {cfg.pause_hold_s:g} 秒即恢复。"
+                    else:
+                        message = f"已暂停：先闭嘴，再持续张嘴 {cfg.pause_hold_s:g} 秒恢复。"
                 elif result.state == "ARMED" and result.reason == "mouth_too_short_retry":
                     message = "张嘴太短，没有选择。目标仍锁定：闭嘴后再短暂张嘴一次即可；移开即取消。"
                 elif result.state == "ARMED":
                     message = (f"目标已锁定：短暂张嘴（{cfg.mouth_min_s:g}–{cfg.mouth_max_s:g} 秒）后闭嘴确认；"
                                "移开即取消。")
                 elif result.state == "MOUTH_OPEN" and result.reason == "close_mouth_to_rearm":
-                    message = "这次张嘴不计数：请先完全闭嘴片刻，再重新张嘴。"
+                    message = ("未先闭嘴复位，这次张嘴不计数：请先完全闭嘴片刻，再重新张嘴！"
+                               if gate.close_alert else "这次张嘴不计数：请先完全闭嘴片刻，再重新张嘴。")
                 elif result.state == "MOUTH_OPEN" and result.reason == "keep_holding_to_pause":
                     message = f"现在闭嘴不会选择；继续张嘴到 {cfg.pause_hold_s:g} 秒即暂停。"
                 elif result.state == "MOUTH_OPEN" and result.reason == "hold_long_for_pause":
                     message = f"还没有锁定目标，闭嘴不会选择；持续张嘴 {cfg.pause_hold_s:g} 秒会暂停。"
                 elif result.state == "MOUTH_OPEN":
                     message = (f"持续张嘴 {cfg.pause_hold_s:g} 秒会暂停；闭嘴则取消。" if args.mode == "dwell"
-                               else f"已就绪时闭嘴即选择；持续张嘴 {cfg.pause_hold_s:g} 秒会暂停。")
+                               else f"现在闭嘴即可确认选择；继续张嘴到 {cfg.pause_hold_s:g} 秒会暂停。")
+                elif result.state == "WAIT_EXIT" and result.reason == "idle_after_expire":
+                    message = "已静置待机：移开指针（或轻张嘴一次）即可重新瞄准。"
                 elif result.state == "WAIT_EXIT":
                     message = "停留选择已完成。移出上一次的目标区域后才能再次选择。"
                 else:
@@ -616,6 +690,7 @@ class Session:
             result = replace(result, point=HeadMapper.clamp_output(result.point, bounds))
 
             # 指针停在 Chrome 输入框上时提示“张嘴即可语音输入”（命中检测在焦点线程里跑）。
+            was_hover_editable = hover_editable
             hovering = False
             if (watcher is not None and not dictating() and not gate.paused and calibration is None
                     and live_point is not None and (result.state, result.reason) in HOVER_STATES):
@@ -652,9 +727,14 @@ class Session:
 
             # 先计入上一段时间，再处理可能结束本轮的点击。
             # 与跟踪失效、暂停或听写相邻的时间段不计入。
+            dt_step = max(0, now - previous)
             active = (not gate.paused and calibration is None and signal is not None and signal.valid
                       and not dictating())
-            practice.advance(max(0, now - previous), previously_active and active and not args.control)
+            if args.control:
+                if previously_active and active:
+                    control_active_s += dt_step
+            else:
+                practice.advance(dt_step, previously_active and active)
             previous = now
 
             if processed:
@@ -666,9 +746,10 @@ class Session:
                 elif signal is not None and not signal.valid:
                     fps = 0.0
                 valid = signal is not None and signal.valid
-                if last_valid and not valid:
-                    logger.write("tracking_lost", reason=signal.reason)
-                last_valid = valid
+                if not holding_glitch:
+                    if last_valid and not valid:
+                        logger.write("tracking_lost", reason=signal.reason)
+                    last_valid = valid
                 # 状态机诊断记录只写一次：写完即从结果里移除，避免下一帧重复。
                 for record in result.records:
                     fields = dict(record)
@@ -758,6 +839,7 @@ class Session:
                             if undone and watcher is not None:
                                 # 撤销通常是因为识别错了：输入框仍有焦点就直接重新待听。
                                 focus_token, focus_source, focus_undone = selection_id, "after_undo", undone
+                                focus_was_hover_editable = False
                                 watcher.request(focus_token)
                             continue
                         withdraw_undo("other_click")
@@ -768,13 +850,22 @@ class Session:
                             mouse.scroll(3 if args.action == "scroll-up" else -3)
                         else:
                             mouse.click(*result.point, button=args.action)
+                        control_clicks += 1
                         logger.write("os_event_posted", action=args.action, point=result.point)
                         selection_id += 1
                         selection = {"id": selection_id, "point": list(result.point), "hit": None}
                         if watcher is not None and args.action == "left":
                             # 点击后检查 Chrome 焦点；落在可编辑输入框上就自动待听。
                             focus_token, focus_source, focus_undone = selection_id, "chrome_text_field", 0
-                            watcher.request(focus_token)
+                            editable_hint = was_hover_editable or hover_editable
+                            focus_was_hover_editable = editable_hint
+                            if editable_hint:
+                                try:
+                                    watcher.request(focus_token, extended=True)
+                                except TypeError:
+                                    watcher.request(focus_token)
+                            else:
+                                watcher.request(focus_token)
                     else:
                         data = practice.click(result.point)
                         if data:
@@ -811,7 +902,20 @@ class Session:
         if dictating():
             stop_dictation("quit")
             logger.write("dictation_end", **dictation.finish(time.monotonic()))
-        self.summary = practice.summary()
+        if args.control:
+            self.summary = {
+                "task": "control",
+                "completed": True,
+                "active_seconds": round(control_active_s, 3),
+                "clicks": control_clicks,
+                "hits": None,
+                "misses": None,
+                "hit_rate_per_click": None,
+                "median_trial_active_s": None,
+                "unintended_clicks_per_active_minute": None,
+            }
+        else:
+            self.summary = practice.summary()
         if not self.summary_written:
             logger.write("session_summary", **self.summary, wall_seconds=round(time.monotonic() - start, 3))
             self.summary_written = True
@@ -820,7 +924,8 @@ class Session:
     def _publish(self, result, signal, frame, fps, calibration, message, selection, dictation=None):
         state = build_snapshot(self.args, self.cfg, self.practice, result, signal, fps=fps,
                                calibration=calibration, message=message, bounds=self.bounds,
-                               paused=self.gate.paused, selection=selection, dictation=dictation)
+                               paused=self.gate.paused, selection=selection, dictation=dictation,
+                               rearmed=self.gate.rearmed, close_alert=self.gate.close_alert)
         if self.drag is not None:
             state["blink_count"] = self.drag.blinks.count
             state["dragging"] = self.drag.dragging
@@ -831,7 +936,7 @@ class Session:
 
 
 def build_snapshot(args, cfg, practice, result, signal, *, fps, calibration, message, bounds,
-                   paused, selection=None, dictation=None):
+                   paused, selection=None, dictation=None, rearmed=True, close_alert=False):
     """界面所需的全部状态，均为可 JSON 序列化的值。``dictation`` 为 None 表示未开启语音输入。"""
     calibrated = calibration is not None and calibration >= 1
     labels = texts.CONTROL_STATE_LABELS if args.control else texts.STATE_LABELS
@@ -852,8 +957,11 @@ def build_snapshot(args, cfg, practice, result, signal, *, fps, calibration, mes
         "mode_label": texts.MODES.get(args.mode, args.mode),
         "action_label": texts.ACTIONS.get(args.action, args.action),
         "state": result.state,
+        "reason": result.reason,
         "label": label,
         "emphasis": result.state in ("ARMED", "MOUTH_OPEN", "DRAGGING") and calibration is None,
+        "rearmed": bool(rearmed),
+        "close_alert": bool(close_alert),
         "progress": round(calibration if calibration is not None else result.progress, 4),
         "calibration": calibration,
         "paused": bool(paused),

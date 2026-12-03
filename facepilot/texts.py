@@ -24,10 +24,12 @@ CONTROL_STATE_LABELS = {**STATE_LABELS, "READY": "就绪", "WAIT_EXIT": "移出�
 REASON_LABELS = {
     ("ARMED", "mouth_too_short_retry"): "太短，再张一次",
     ("ARMED", "instant_zone"): "张嘴即确认",
+    ("MOUTH_OPEN", "release_short_for_click_hold_long_for_pause"): "闭嘴即确认",
     ("MOUTH_OPEN", "close_mouth_to_rearm"): "不计数，先闭嘴",
     ("MOUTH_OPEN", "keep_holding_to_pause"): "继续张嘴 → 暂停",
     ("MOUTH_OPEN", "hold_long_for_pause"): "未锁定，不会选择",
     ("PAUSED", "keep_holding_to_resume"): "继续张嘴 → 恢复",
+    ("WAIT_EXIT", "idle_after_expire"): "静置待机",
 }
 
 
@@ -88,6 +90,7 @@ def dictation_message(state, wait_left_s, auto, undone=0):
 
 
 NOTHING_TO_DELETE = "这次听写还没有输入内容，没有可删除的。"
+FOCUS_RETRY_HINT = "输入框尚未就绪，可再点一次开始语音输入。"
 
 
 def deleted(chars):

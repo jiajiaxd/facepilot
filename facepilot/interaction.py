@@ -40,17 +40,17 @@ _EPS = 1e-9
 @dataclass(frozen=True)
 class GateConfig:
     mode: str = "dual"
-    dwell_s: float = 0.8
-    stable_radius: float = 18.0
-    cancel_radius: float = 65.0
+    dwell_s: float = 0.65
+    stable_radius: float = 22.0
+    cancel_radius: float = 75.0
     confirm_window_s: float = 2.0
     mouth_open: float = 0.55
     mouth_close: float = 0.30
     mouth_min_s: float = 0.10
-    mouth_max_s: float = 1.0
-    pause_hold_s: float = 1.6
+    mouth_max_s: float = 1.25
+    pause_hold_s: float = 1.8
     cooldown_s: float = 0.8
-    closed_rearm_s: float = 0.15
+    closed_rearm_s: float = 0.10
     max_frame_gap_s: float = 0.35
 
     def __post_init__(self) -> None:
@@ -100,6 +100,10 @@ class IntentGate:
     RETRY_WINDOW_S = 1.0       # confirmation time guaranteed after such a retry
     SETTLE_SPEED = 150.0       # px/s; below this the pointer counts as settling
     SPEED_SMOOTHING_S = 0.05
+    REARM_GLITCH_GRACE_S = 0.06  # 1-2 frames hovering above mouth_close won't wipe closed rearm
+    DWELL_JITTER_GRACE_S = 0.08  # brief micro-excursion pauses dwell instead of resetting it
+    DWELL_JITTER_MARGIN = 1.35   # max radius multiplier eligible for micro-excursion grace
+    NOT_REARMED_ALERT_S = 0.8    # holding an ineligible open mouth this long flags UI alert
 
     def __init__(self, config: Optional[GateConfig] = None, paused: bool = True):
         self.config = config or GateConfig()
@@ -113,6 +117,19 @@ class IntentGate:
     @property
     def paused(self) -> bool:
         return self._paused
+
+    @property
+    def rearmed(self) -> bool:
+        return self._rearmed
+
+    @property
+    def close_alert(self) -> bool:
+        """True when holding an ineligible open mouth long enough to look stuck."""
+        if (not self._mouth_is_open or self._mouth_since is None or self._last_now is None):
+            return False
+        if not (self._long_consumed or not self._mouth_eligible):
+            return False
+        return self._last_now - self._mouth_since + _EPS >= self.NOT_REARMED_ALERT_S
 
     def set_paused(self, paused: bool) -> None:
         self._paused = bool(paused)
@@ -129,9 +146,12 @@ class IntentGate:
         self._mouth_eligible = False
         self._long_consumed = False
         self._closed_since: Optional[float] = None
+        self._closed_banked = 0.0
+        self._closed_glitch_since: Optional[float] = None
         self._rearmed = False
         self._cooldown_until = float("-inf")
         self._exit_point: Optional[Point] = None
+        self._exit_reason = ""
         self._prev_point: Optional[Point] = None
         self._speed = 0.0
         self._gesture_from = ""
@@ -164,6 +184,7 @@ class IntentGate:
         """
         self.reset()
         self._exit_point = (float(point[0]), float(point[1]))
+        self._exit_reason = "move_outside_previous_dwell_region"
 
     # ---- pending intent -------------------------------------------------
 
@@ -178,6 +199,9 @@ class IntentGate:
             self._candidate: Optional[Point] = None
             self._candidate_since: Optional[float] = None
             self._dwell_banked = 0.0
+            self._dwell_elapsed = 0.0
+            self._dwell_out_since: Optional[float] = None
+            self._dwell_out_banked = 0.0
             self._win_n, self._win_sum2, self._win_max = 0, 0.0, 0.0
         self._armed_point: Optional[Point] = None
         self._armed_since: Optional[float] = None
@@ -220,9 +244,17 @@ class IntentGate:
         self._cancel_reason = reason
 
     def _check_confirmation(self, now: float, point: Point) -> None:
-        if self._armed_since is not None:
+        # Once the user has already started opening their mouth to confirm, do
+        # not let confirm_window_s cut the click off mid-release; mouth_max_s
+        # and cancel_radius still bound the confirmation.
+        if self._armed_since is not None and not self._confirming:
             if now - self._armed_since + _EPS >= self.config.confirm_window_s:
+                idle_point = self._armed_point if self._armed_attempts == 0 else None
                 self._cancel_confirmation("confirmation_expired")
+                if idle_point is not None:
+                    self._exit_point = idle_point
+                    self._exit_reason = "idle_after_expire"
+                    self._cancel_reason = ""
                 return
         frozen = self._confirmation_point or self._armed_point
         if frozen is not None and hypot(point[0] - frozen[0], point[1] - frozen[1]) > self.config.cancel_radius:
@@ -234,6 +266,7 @@ class IntentGate:
         self._cooldown_until = now + self.config.cooldown_s
         if self.config.mode == "dwell":
             self._exit_point = point
+            self._exit_reason = "move_outside_previous_dwell_region"
         return self._result("COOLDOWN", point, events=("click",), reason="click")
 
     def _toggle_pause_from_mouth(self) -> str:
@@ -243,6 +276,7 @@ class IntentGate:
         self._end_attempt()
         self._cooldown_until = float("-inf")
         self._exit_point = None
+        self._exit_reason = ""
         event = "pause" if self._paused else "resume"
         self._gesture_outcome = event
         return event
@@ -319,6 +353,8 @@ class IntentGate:
             self._mouth_eligible = self._rearmed
             self._rearmed = False
             self._closed_since = None
+            self._closed_banked = 0.0
+            self._closed_glitch_since = None
             self._long_consumed = False
             self._gesture_from = self._last_state
             self._gesture_peak = mouth
@@ -339,8 +375,11 @@ class IntentGate:
                 # never confirm it), and an early gesture only pauses the dwell
                 # timer: mouth-open time does not count toward the dwell.
                 if self._armed_point is None and self._candidate_since is not None:
-                    self._dwell_banked = now - self._candidate_since
+                    self._dwell_banked = (self._dwell_out_banked if self._dwell_out_since is not None
+                                          else max(0.0, now - self._candidate_since))
                     self._candidate_since = None
+                    self._dwell_out_since = None
+                    self._dwell_out_banked = 0.0
                     self._attempt_interruptions += 1
             else:
                 # Opening before dwell finishes must not create a latent click.
@@ -368,8 +407,11 @@ class IntentGate:
                 reason = "keep_holding_to_resume"
             elif held > c.mouth_max_s + _EPS:
                 reason = "keep_holding_to_pause"
+                progress = (held - c.mouth_max_s) / max(c.pause_hold_s - c.mouth_max_s, _EPS)
             elif self._confirming:
-                reason = "release_short_for_click_hold_long_for_pause"
+                # Keep the confirmation ring steady/full rather than climbing
+                # toward pause_hold_s, so users close promptly instead of waiting.
+                reason, progress = "release_short_for_click_hold_long_for_pause", 1.0
             elif self._cancel_reason:
                 reason = self._cancel_reason
             else:
@@ -378,22 +420,32 @@ class IntentGate:
                                 progress, reason=reason)
 
         # A closed interval is observed before accepting any new mouth gesture.
+        # A brief 1-2 frame hover in the deadband pauses accumulation rather
+        # than wiping it out immediately.
         if mouth <= c.mouth_close:
             if self._closed_since is None:
                 self._closed_since = now
-            if now - self._closed_since + _EPS >= c.closed_rearm_s:
+            else:
+                self._closed_banked += max(0.0, now - self._closed_since)
+                self._closed_since = now
+            self._closed_glitch_since = None
+            if self._closed_banked + _EPS >= c.closed_rearm_s:
                 self._rearmed = True
         else:
             self._closed_since = None
+            if self._closed_glitch_since is None:
+                self._closed_glitch_since = now
+            if now - self._closed_glitch_since > self.REARM_GLITCH_GRACE_S + _EPS:
+                self._closed_banked = 0.0
 
         if self._paused:
             return self._result("PAUSED", reason="hold_mouth_to_resume" if self._rearmed else "close_mouth_to_rearm")
 
-        # Dwell-only comparison requires leaving the clicked region. Even a
-        # very long stationary wait cannot generate repeated dwell clicks.
+        # Dwell-only comparison, post-dictation, and post-idle-expiry wait for exit.
         if self._exit_point is not None:
             if hypot(point[0] - self._exit_point[0], point[1] - self._exit_point[1]) > c.stable_radius:
                 self._exit_point = None
+                self._exit_reason = ""
         # Cooldown blocks new actions only; the pointer keeps following the
         # head so the next target can be approached without a visible stall.
         if now + _EPS < self._cooldown_until:
@@ -401,7 +453,7 @@ class IntentGate:
             return self._result("COOLDOWN", progress=1.0 - remaining / max(c.cooldown_s, _EPS),
                                 reason="cooldown")
         if self._exit_point is not None:
-            return self._result("WAIT_EXIT", reason="move_outside_previous_dwell_region")
+            return self._result("WAIT_EXIT", reason=self._exit_reason or "move_outside_previous_dwell_region")
         if not self._rearmed:
             if self._armed_point is not None:
                 return self._result("ARMED", self._armed_point, 1.0, reason="mouth_too_short_retry")
@@ -464,7 +516,14 @@ class IntentGate:
         self._mouth_eligible = False
         self._long_consumed = False
         self._closed_since = now
+        self._closed_banked = 0.0
+        self._closed_glitch_since = None
         self._rearmed = c.closed_rearm_s == 0
+        # If the user was resting after an idle lock expiry and deliberately
+        # opened/closed their mouth, let them wake up dwell at the same spot.
+        if long_event is None and self._exit_reason == "idle_after_expire":
+            self._exit_point = None
+            self._exit_reason = ""
 
         if retry:
             # Keep the lock: the user only needs to open again, not re-dwell.
@@ -508,20 +567,52 @@ class IntentGate:
 
         # The anchor stays fixed throughout this dwell interval; slow drift
         # cannot accumulate time by sliding a moving stability window.
-        if (self._candidate is None
-                or hypot(point[0] - self._candidate[0], point[1] - self._candidate[1]) > c.stable_radius):
-            if self._candidate is not None:
+        # A brief micro-excursion slightly past stable_radius pauses dwell
+        # instead of immediately wiping it out.
+        if self._candidate is None:
+            self._candidate, self._candidate_since = point, now
+            self._dwell_elapsed = 0.0
+            self._dwell_out_since = None
+            self._dwell_out_banked = 0.0
+            self._win_n, self._win_sum2, self._win_max = 0, 0.0, 0.0
+        else:
+            distance = hypot(point[0] - self._candidate[0], point[1] - self._candidate[1])
+            if distance <= c.stable_radius:
+                if self._dwell_out_since is not None:
+                    self._candidate_since = now - self._dwell_out_banked
+                    self._dwell_out_since = None
+                    self._dwell_out_banked = 0.0
+            elif distance <= c.stable_radius * self.DWELL_JITTER_MARGIN:
+                if self._dwell_out_since is None:
+                    self._dwell_out_since = now
+                    self._dwell_out_banked = self._dwell_elapsed
+                if now - self._dwell_out_since <= self.DWELL_JITTER_GRACE_S + _EPS:
+                    return self._result("DWELLING", progress=self._dwell_out_banked / c.dwell_s,
+                                        reason="keep_pointer_still")
                 self._attempt_resets += 1
                 if self._speed < self.SETTLE_SPEED:
                     self._attempt_settle_resets += 1
-            self._candidate, self._candidate_since = point, now
-            self._win_n, self._win_sum2, self._win_max = 0, 0.0, 0.0
+                self._candidate, self._candidate_since = point, now
+                self._dwell_elapsed = 0.0
+                self._dwell_out_since = None
+                self._dwell_out_banked = 0.0
+                self._win_n, self._win_sum2, self._win_max = 0, 0.0, 0.0
+            else:
+                self._attempt_resets += 1
+                if self._speed < self.SETTLE_SPEED:
+                    self._attempt_settle_resets += 1
+                self._candidate, self._candidate_since = point, now
+                self._dwell_elapsed = 0.0
+                self._dwell_out_since = None
+                self._dwell_out_banked = 0.0
+                self._win_n, self._win_sum2, self._win_max = 0, 0.0, 0.0
         distance = hypot(point[0] - self._candidate[0], point[1] - self._candidate[1])
         self._win_n += 1
         self._win_sum2 += distance * distance
         self._win_max = max(self._win_max, distance)
 
         elapsed = now - self._candidate_since
+        self._dwell_elapsed = elapsed
         if elapsed + _EPS >= c.dwell_s:
             if c.mode == "dwell":
                 self._record_dwell(now, "click")

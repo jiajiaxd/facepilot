@@ -27,8 +27,8 @@ class ThresholdTests(unittest.TestCase):
         # From the 2026-11-19 probe: closed P95 0.032, opening peaks 0.32-0.47.
         result, reason = thresholds_from(0.032, [0.43, 0.47, 0.46, 0.43, 0.37, 0.32])
         self.assertEqual(reason, "")
-        self.assertAlmostEqual(result.mouth_open, 0.205, places=3)
-        self.assertAlmostEqual(result.mouth_close, 0.104, places=3)
+        self.assertAlmostEqual(result.mouth_open, 0.176, places=3)
+        self.assertAlmostEqual(result.mouth_close, 0.118, places=3)
         self.assertLess(result.mouth_open, min(result.peaks))
         self.assertGreater(result.mouth_close, result.closed_p95)
         GateConfig(mouth_open=result.mouth_open, mouth_close=result.mouth_close)
@@ -37,11 +37,11 @@ class ThresholdTests(unittest.TestCase):
         self.assertEqual(thresholds_from(0.05, [0.14, 0.30, 0.31]), (None, "openings_too_small"))
 
     def test_lower_clamp_must_not_exceed_a_weak_peak(self):
-        # gap 0.13 would give 0.078, clamped to 0.15, too close to the 0.13 peak.
+        # gap 0.13 would give 0.065, clamped to 0.15, too close to the 0.13 peak.
         self.assertEqual(thresholds_from(0.0, [0.13, 0.5, 0.5]), (None, "openings_too_small"))
 
     def test_upper_clamp(self):
-        result, _ = thresholds_from(0.30, [1.0, 1.0, 1.0])
+        result, _ = thresholds_from(0.50, [1.0, 1.0, 1.0])
         self.assertEqual(result.mouth_open, 0.70)
         self.assertLess(result.mouth_close, result.mouth_open)
 

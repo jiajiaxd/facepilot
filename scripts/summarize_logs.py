@@ -35,9 +35,9 @@ FIELDS = (
     "session_status", "summary_present", "incomplete_reason", "completed",
     "error_kind", "hits", "clicks", "misses", "hit_rate_per_click",
     "median_trial_active_s", "unintended_clicks_per_active_minute",
-    "active_seconds", "wall_seconds", "tracking_loss_count",
+    "active_seconds", "wall_seconds", "tracking_loss_count", "tracking_glitch_recovered",
     "observed_practice_clicks", "observed_target_hits", "observed_target_misses",
-    "observed_idle_clicks", "malformed_lines",
+    "observed_idle_clicks", "observed_os_clicks", "malformed_lines",
     "diagnostics_present",
     "dwell_count", "dwell_median_total_s", "dwell_median_travel_s", "dwell_median_settle_s",
     "dwell_mean_settle_resets", "dwell_median_window_rms_px", "dwell_mouth_interruptions",
@@ -85,7 +85,8 @@ class _Session:
         self.start = None
         self.summary = None
         self.tracking_losses = 0
-        self.clicks = self.target_hits = self.target_misses = self.idle_clicks = 0
+        self.tracking_glitches = 0
+        self.clicks = self.target_hits = self.target_misses = self.idle_clicks = self.os_clicks = 0
         self.observed_tasks = set()
         self.malformed = 0
         self.records = 0
@@ -94,7 +95,8 @@ class _Session:
 
     def row(self, source, index):
         start, summary = self.start or {}, self.summary or {}
-        task = start.get("task") or summary.get("task")
+        is_control = start.get("control") is True
+        task = "control" if is_control else (start.get("task") or summary.get("task"))
         if not task and len(self.observed_tasks) == 1:
             task = next(iter(self.observed_tasks))
         reasons = []
@@ -106,7 +108,7 @@ class _Session:
             reasons.append("unfinished_task")
         if self.malformed:
             reasons.append("malformed_lines")
-        if (start.get("task") and summary.get("task")
+        if (not is_control and start.get("task") and summary.get("task")
                 and start["task"] != summary["task"]):
             reasons.append("task_mismatch")
         row = {key: "" for key in FIELDS}
@@ -125,10 +127,12 @@ class _Session:
             # exact count in that case. Other observed_* fields explicitly
             # remain counts of successfully decoded observations.
             tracking_loss_count="" if self.malformed else self.tracking_losses,
+            tracking_glitch_recovered="" if self.malformed else self.tracking_glitches,
             observed_practice_clicks=self.clicks,
             observed_target_hits=self.target_hits,
             observed_target_misses=self.target_misses,
             observed_idle_clicks=self.idle_clicks,
+            observed_os_clicks=self.os_clicks,
             malformed_lines=self.malformed,
         )
         # Calibrated thresholds replace the session-start config values.
@@ -220,6 +224,10 @@ def summarize_lines(lines, source="<stream>"):
             current.armed.append(record)
         elif kind == "tracking_lost":
             current.tracking_losses += 1
+        elif kind == "tracking_glitch_recovered":
+            current.tracking_glitches += 1
+        elif kind == "os_event_posted":
+            current.os_clicks += 1
         elif kind == "practice_click":
             current.clicks += 1
             task = record.get("task") or (current.start or {}).get("task")

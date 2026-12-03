@@ -50,6 +50,12 @@ _K_CG_EVENT_MOUSE_MOVED = 5
 _K_CG_EVENT_LEFT_MOUSE_DRAGGED = 6
 _K_CG_MOUSE_EVENT_CLICK_STATE = 1
 _K_CG_SCROLL_EVENT_UNIT_LINE = 1
+# Core Graphics window levels: normal (0), floating (3), modal (8), utility (19),
+# status/Control Center popovers (25), popup menus (101).
+# Excluded: Dock (20), MainMenu/Menubar (24), Dragging (500), ScreenSaver (1000)+.
+_IGNORED_OVERLAY_LAYERS = frozenset({20, 24})
+_MAX_DRAG_WINDOW_LAYER = 500
+_IGNORED_WINDOW_OWNERS = frozenset({"Window Server"})
 _BUTTONS = {
     "left": (0, 1, 2),
     "right": (1, 3, 4),
@@ -84,6 +90,56 @@ def _utf16_chunks(text: str, size: int) -> list[list[int]]:
     if current:
         chunks.append(current)
     return chunks
+
+
+def _drag_region_from_windows(
+    windows: Any,
+    point: tuple[float, float],
+    *,
+    display_bounds: tuple[float, float, float, float],
+    own_pid: int,
+) -> tuple[int, int] | None:
+    """Return the topmost draggable window identity ``(pid, number)`` at ``point``.
+
+    Accepts normal app windows (layer 0) and interactive floating/modal/status/
+    menu-bar popovers (0 < layer < 500), while skipping system shells (Dock,
+    Menubar, Window Server), full-screen non-normal backdrop containers, and
+    this process's own click-through overlay. Hitting this process's own normal
+    window still stops the search so drags cannot pass through it.
+    """
+    x, y = point
+    _, origin_y, display_w, display_h = display_bounds
+    for window in windows or ():
+        layer = window.get("kCGWindowLayer")
+        if layer is None or layer < 0 or layer >= _MAX_DRAG_WINDOW_LAYER:
+            continue
+        if not window.get("kCGWindowAlpha"):
+            continue
+        bounds = window.get("kCGWindowBounds")
+        if not bounds:
+            continue
+        wx, wy = bounds["X"], bounds["Y"]
+        width, height = bounds["Width"], bounds["Height"]
+        if width < 2 or height < 2:
+            continue
+        if not (wx <= x < wx + width and wy <= y < wy + height):
+            continue
+        owner = window.get("kCGWindowOwnerName") or ""
+        if owner in _IGNORED_WINDOW_OWNERS:
+            continue
+        pid = window.get("kCGWindowOwnerPID")
+        number = window.get("kCGWindowNumber")
+        if layer == 0:
+            return (pid, number) if pid and pid != own_pid and number else None
+        if layer in _IGNORED_OVERLAY_LAYERS or pid == own_pid:
+            continue
+        if width >= display_w * 0.95 and height >= display_h * 0.95:
+            continue
+        if height <= 44 and width >= display_w * 0.9 and wy <= origin_y + 4:
+            continue
+        if pid and number:
+            return (pid, number)
+    return None
 
 
 def _bind(library: Any, name: str, argtypes: list[Any], restype: Any) -> None:
@@ -256,24 +312,17 @@ class MacMouse:
                 self._cf.CFRelease(event)
 
     def drag_region(self, point):
-        """Return the topmost normal window's identity at a global point."""
+        """Return the topmost draggable window's identity at a global point."""
         import Quartz
 
-        x, y = point
+        with self._lock:
+            self._ensure_open()
+            display_bounds = self._read_bounds()
         options = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
         windows = Quartz.CGWindowListCopyWindowInfo(options, Quartz.kCGNullWindowID)
-        for window in windows or ():
-            if window.get(Quartz.kCGWindowLayer) != 0 or not window.get(Quartz.kCGWindowAlpha):
-                continue
-            bounds = window.get(Quartz.kCGWindowBounds)
-            if not bounds:
-                continue
-            if (bounds["X"] <= x < bounds["X"] + bounds["Width"]
-                    and bounds["Y"] <= y < bounds["Y"] + bounds["Height"]):
-                pid = window.get(Quartz.kCGWindowOwnerPID)
-                number = window.get(Quartz.kCGWindowNumber)
-                return (pid, number) if pid and pid != os.getpid() and number else None
-        return None
+        return _drag_region_from_windows(
+            windows, point, display_bounds=display_bounds, own_pid=os.getpid()
+        )
 
     def button_down(self, x: float, y: float) -> None:
         """Begin a left drag with a release event allocated before pressing."""

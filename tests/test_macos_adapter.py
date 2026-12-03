@@ -5,7 +5,7 @@ import types
 import unittest
 from unittest.mock import patch
 
-from facepilot.macos import CGRect, CGPoint, CGSize, MacMouse
+from facepilot.macos import CGRect, CGPoint, CGSize, MacMouse, _drag_region_from_windows
 
 
 class Function:
@@ -253,6 +253,81 @@ class MacMouseTests(unittest.TestCase):
         with patch("facepilot.macos.sys.platform", "linux"):
             with self.assertRaisesRegex(RuntimeError, "只支持 macOS"):
                 MacMouse()
+
+    def test_drag_region_supports_menubar_popovers_and_skips_system_shells(self):
+        display = (0.0, 0.0, 1470.0, 956.0)
+        own_pid = 9999
+
+        def win(layer, pid, number, x, y, w, h, *, owner="App", alpha=1.0):
+            return {
+                "kCGWindowLayer": layer,
+                "kCGWindowAlpha": alpha,
+                "kCGWindowOwnerPID": pid,
+                "kCGWindowOwnerName": owner,
+                "kCGWindowNumber": number,
+                "kCGWindowBounds": {"X": x, "Y": y, "Width": w, "Height": h},
+            }
+
+        windows = [
+            # FacePilot's own click-through overlay at NSScreenSaverWindowLevel.
+            win(1000, own_pid, 1, 0, 0, 1470, 956, owner="Python"),
+            # Menu bar popup (e.g., third-party popover or submenu).
+            win(101, 600, 61, 800, 36, 260, 120, owner="1Password"),
+            # Control Center Sound volume popover at status window level.
+            win(25, 50409, 51, 1050, 36, 320, 140, owner="控制中心"),
+            # System Menubar strip and full-screen Notification Center / Dock shells.
+            win(24, 601, 21, 0, 0, 1470, 33, owner="Window Server"),
+            win(23, 50440, 22, 0, 0, 1470, 956, owner="通知中心"),
+            win(20, 50433, 23, 0, 0, 1470, 956, owner="程序坞"),
+            # Floating utility / PiP panel.
+            win(3, 700, 71, 60, 60, 300, 200, owner="PiP"),
+            # FacePilot's own main status window (layer 0) occluding Chrome behind it.
+            win(0, own_pid, 91, 1000, 100, 420, 400, owner="Python"),
+            # Normal application window behind FacePilot and the volume popover.
+            win(0, 90194, 81, 200, 140, 1100, 650, owner="Google Chrome"),
+        ]
+
+        # Volume slider popover over empty top-right desktop (Y < 100) is matched.
+        self.assertEqual(
+            _drag_region_from_windows(windows, (1187, 70), display_bounds=display, own_pid=own_pid),
+            (50409, 51),
+        )
+        # Volume slider popover in front of FacePilot's own main window still wins.
+        self.assertEqual(
+            _drag_region_from_windows(windows, (1187, 130), display_bounds=display, own_pid=own_pid),
+            (50409, 51),
+        )
+        # Popup menu popover (layer 101) and floating panel (layer 3) are matched.
+        self.assertEqual(
+            _drag_region_from_windows(windows, (900, 80), display_bounds=display, own_pid=own_pid),
+            (600, 61),
+        )
+        self.assertEqual(
+            _drag_region_from_windows(windows, (120, 120), display_bounds=display, own_pid=own_pid),
+            (700, 71),
+        )
+        # Normal window underneath full-screen Dock/Notification Center shells is matched.
+        self.assertEqual(
+            _drag_region_from_windows(windows, (500, 400), display_bounds=display, own_pid=own_pid),
+            (90194, 81),
+        )
+        # FacePilot's own normal window blocks drags into Chrome behind it.
+        self.assertIsNone(
+            _drag_region_from_windows(windows, (1150, 300), display_bounds=display, own_pid=own_pid)
+        )
+        # Menubar strip and empty desktop outside all app/popover windows return None.
+        self.assertIsNone(
+            _drag_region_from_windows(windows, (1187, 16), display_bounds=display, own_pid=own_pid)
+        )
+        self.assertIsNone(
+            _drag_region_from_windows(windows, (20, 900), display_bounds=display, own_pid=own_pid)
+        )
+        # Full-screen normal app window (layer 0) is still draggable.
+        fullscreen_app = [win(0, 90194, 82, 0, 0, 1470, 956, owner="Google Chrome")]
+        self.assertEqual(
+            _drag_region_from_windows(fullscreen_app, (700, 500), display_bounds=display, own_pid=own_pid),
+            (90194, 82),
+        )
 
 
 if __name__ == "__main__":

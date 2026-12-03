@@ -162,6 +162,25 @@ class SummarySemanticsTests(unittest.TestCase):
         self.assertEqual(old["diagnostics_present"], "false")
         self.assertEqual((old["dwell_count"], old["mouth_gestures"], old["armed_click_rate"]), ("", "", ""))
 
+    def test_control_session_summary_and_glitch_counts(self):
+        records = [
+            {"event": "session_start", "mode": "dual", "task": "control", "control": True,
+             "simulated": False, "gate_diagnostics": 1},
+            {"event": "tracking_glitch_recovered", "reason": "Multiple faces", "duration_s": 0.12},
+            {"event": "os_event_posted", "action": "left", "point": [100, 100]},
+            {"event": "os_event_posted", "action": "left", "point": [200, 200]},
+            {"event": "session_summary", "task": "control", "completed": True,
+             "active_seconds": 42.5, "wall_seconds": 60.0, "clicks": 2},
+        ]
+        row = self.rows(records)[0]
+        self.assertEqual(row["task"], "control")
+        self.assertEqual(row["session_status"], "completed")
+        self.assertEqual(row["error_kind"], "")
+        self.assertEqual(row["active_seconds"], 42.5)
+        self.assertEqual(row["clicks"], 2)
+        self.assertEqual(row["observed_os_clicks"], 2)
+        self.assertEqual(row["tracking_glitch_recovered"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -304,9 +304,10 @@ class FocusWatcher:
 
     def __init__(self, focus: Any, delay_s: float = 0.25, retry_s: float = 0.12,
                  give_up_s: float = 1.0, hover_s: float = 0.15, sleep=time.sleep,
-                 clock=time.monotonic) -> None:
+                 clock=time.monotonic, extended_give_up_s: float = 1.8) -> None:
         self._focus = focus
         self._delay, self._retry, self._give_up = delay_s, retry_s, give_up_s
+        self._extended_give_up = max(give_up_s, extended_give_up_s)
         self._hover_s = hover_s
         self._sleep, self._clock = sleep, clock
         self._requests: queue.SimpleQueue = queue.SimpleQueue()
@@ -318,8 +319,8 @@ class FocusWatcher:
         self._thread = threading.Thread(target=self._run, name="chrome-focus", daemon=True)
         self._thread.start()
 
-    def request(self, token: int) -> None:
-        self._requests.put(token)
+    def request(self, token: int, *, extended: bool = False) -> None:
+        self._requests.put((token, bool(extended)))
 
     def probe(self, point: tuple[float, float]) -> None:
         with self._probe_lock:
@@ -344,38 +345,47 @@ class FocusWatcher:
             except queue.Empty:
                 return out
 
-    def _latest(self, token: Optional[int]) -> Optional[int]:
+    def _latest(self, item: Optional[tuple[int, bool]]) -> Optional[tuple[int, bool]]:
         while True:
             try:
-                token = self._requests.get_nowait()
+                item = self._requests.get_nowait()
             except queue.Empty:
-                return token
+                return item
 
     def _run(self) -> None:
         while not self._stop.is_set():
             try:
-                token = self._requests.get(timeout=self._hover_s)
+                item = self._requests.get(timeout=self._hover_s)
             except queue.Empty:
                 self._run_probe()
                 continue
-            if token is None:
+            if item is None:
                 break
+            token, extended = item
             started = self._clock()
             self._sleep(self._delay)
-            token = self._latest(token)
-            if token is None:
+            latest = self._latest((token, extended))
+            if latest is None:
                 break
+            token, extended = latest
+            enhanced_before = len(getattr(self._focus, "enhanced_pids", ()))
             while True:
                 try:
                     result = self._focus.check()
                 except Exception as exc:  # report, never kill the worker
                     result = FocusResult("unavailable", subrole=f"error: {exc}")
                 newer = self._latest(None)
+                if self._stop.is_set():
+                    return
                 if newer is not None:
-                    token, started = newer, self._clock()
+                    token, extended = newer
+                    started = self._clock()
+                    enhanced_before = len(getattr(self._focus, "enhanced_pids", ()))
                     self._sleep(self._delay)
                     continue
-                if result.kind != "unavailable" or self._clock() - started >= self._give_up:
+                newly_enhanced = len(getattr(self._focus, "enhanced_pids", ())) > enhanced_before
+                limit = self._extended_give_up if (extended or newly_enhanced) else self._give_up
+                if result.kind != "unavailable" or self._clock() - started >= limit:
                     break
                 self._sleep(self._retry)
             self._results.put((token, result))

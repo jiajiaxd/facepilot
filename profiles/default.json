@@ -1,13 +1,13 @@
 {
   "mode": "dual",
-  "dwell_s": 0.8,
-  "stable_radius": 18.0,
-  "cancel_radius": 65.0,
+  "dwell_s": 0.65,
+  "stable_radius": 22.0,
+  "cancel_radius": 75.0,
   "confirm_window_s": 2.0,
   "mouth_min_s": 0.10,
-  "mouth_max_s": 1.0,
-  "pause_hold_s": 1.6,
+  "mouth_max_s": 1.25,
+  "pause_hold_s": 1.8,
   "cooldown_s": 0.8,
-  "closed_rearm_s": 0.15,
+  "closed_rearm_s": 0.10,
   "max_frame_gap_s": 0.35
 }

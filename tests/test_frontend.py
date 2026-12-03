@@ -9,7 +9,7 @@ import unittest
 import numpy as np
 
 from facepilot import app, texts, webpage
-from facepilot.engine import Session, build_snapshot
+from facepilot.engine import Session, TrackingGuard, build_snapshot
 from facepilot.experiment import EventLog, Practice
 from facepilot.gui import Bridge
 from facepilot.interaction import GateResult
@@ -91,6 +91,32 @@ class SnapshotTests(unittest.TestCase):
         for state in ("PAUSED", "READY", "DWELLING", "ARMED", "MOUTH_OPEN", "COOLDOWN", "WAIT_EXIT"):
             self.assertIn(state, texts.STATE_LABELS)
             self.assertIn(state, texts.CONTROL_STATE_LABELS)
+
+    def test_snapshot_exposes_reason_rearmed_and_close_alert(self):
+        args, cfg = simulate_args()
+        result = GateResult("MOUTH_OPEN", (100.0, 200.0), 1.0,
+                            reason="release_short_for_click_hold_long_for_pause")
+        s = build_snapshot(args, cfg, Practice(), result, FaceSignal(True, "Tracking", mouth=0.6),
+                           fps=30.0, calibration=None, message="消息", bounds=Practice.AREA,
+                           paused=False, rearmed=False, close_alert=True)
+        self.assertEqual(s["label"], "闭嘴即确认")
+        self.assertEqual(s["reason"], "release_short_for_click_hold_long_for_pause")
+        self.assertFalse(s["rearmed"])
+        self.assertTrue(s["close_alert"])
+
+    def test_tracking_guard_absorbs_transient_glitch_and_fails_closed_when_sustained(self):
+        guard = TrackingGuard(grace_s=0.22)
+        self.assertTrue(guard.should_hold(1.00, "Multiple faces", active=True))
+        self.assertTrue(guard.should_hold(1.15, "Multiple faces", active=True))
+        # Recovery before grace_s logs duration and clears without pausing.
+        self.assertEqual(guard.on_valid(1.18), {"reason": "Multiple faces", "duration_s": 0.18})
+        self.assertIsNone(guard.on_valid(1.20))
+        # Sustained loss past grace_s fails closed.
+        self.assertTrue(guard.should_hold(2.00, "No face", active=True))
+        self.assertFalse(guard.should_hold(2.25, "No face", active=True))
+        # Non-transient errors or inactive sessions fail closed immediately.
+        self.assertFalse(guard.should_hold(3.00, "Frame too old", active=True))
+        self.assertFalse(guard.should_hold(3.00, "Multiple faces", active=False))
 
 
 class SessionTests(unittest.TestCase):

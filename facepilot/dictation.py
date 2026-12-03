@@ -98,14 +98,26 @@ class DictationConfig:
     undo_offset: float = 120.0    # distance from the frozen pointer to its centre
     move_grace_s: float = 0.6     # head moves are ignored this long after a session starts
     move_hold_s: float = 0.25     # the pointer must stay outside move_radius this long
+    # Wider tolerance once speech has started so natural nods or glancing at
+    # recognized text do not cut dictation short; None defaults to 1.85 * move_radius.
+    listening_move_radius: Optional[float] = None
 
     # These two may be zero (no grace / react on the first frame outside).
     _MAY_BE_ZERO = ("move_grace_s", "move_hold_s")
+    LISTENING_RADIUS_SCALE = 1.85
 
     def __post_init__(self) -> None:
         for name, value in vars(self).items():
+            if name == "listening_move_radius" and value is None:
+                continue
             if not isfinite(value) or value < 0 or (value == 0 and name not in self._MAY_BE_ZERO):
                 raise ValueError(f"{name} must be finite and positive")
+
+    @property
+    def effective_listening_radius(self) -> float:
+        if self.listening_move_radius is not None:
+            return self.listening_move_radius
+        return round(self.move_radius * self.LISTENING_RADIUS_SCALE, 1)
 
 
 class DictationController:
@@ -217,11 +229,12 @@ class DictationController:
         if self.state not in (WAITING, LISTENING):
             return None
         c = self.config
+        radius = c.move_radius if self.state == WAITING else c.effective_listening_radius
         outside = False
         if point is not None and self._anchor is not None:
             self._move_px = self._distance(point)
             self._max_move_px = max(self._max_move_px, self._move_px)
-            outside = self._move_px > c.move_radius
+            outside = self._move_px > radius
         if not outside:
             self._outside_since = None
         elif self._outside_since is None:

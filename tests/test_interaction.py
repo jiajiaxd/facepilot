@@ -30,10 +30,10 @@ class Stream:
         return self.result
 
     def arm(self):
-        self.hold(1.10)
-        if self.result.state != "ARMED":
-            raise AssertionError(f"Expected ARMED, got {self.result}")
-        return self.result
+        for _ in range(30):
+            if self.frame().state == "ARMED":
+                return self.result
+        raise AssertionError(f"Expected ARMED, got {self.result}")
 
     def short_mouth(self, point=(100.0, 100.0), seconds=0.30):
         self.hold(seconds, point, mouth=0.8)
@@ -83,14 +83,14 @@ class IntentGateTests(unittest.TestCase):
 
     def test_early_mouth_pauses_dwell_progress_instead_of_resetting(self):
         _, s = self.active()
-        s.hold(0.40)                      # dwell anchored at 0.20 s
+        s.hold(0.40)                      # dwell anchored after closed rearm
         before = s.result.progress
         self.assertGreater(before, 0.2)
         opened = s.frame(mouth=0.8)
         self.assertEqual(opened.reason, "hold_long_for_pause")
         s.hold(0.60, mouth=0.8)           # mouth-open time is not dwell time
         s.frame(mouth=0)
-        s.hold(0.15)                      # closed rearm
+        s.hold(0.10)                      # closed rearm (0.10 s)
         resumed = s.frame()
         self.assertEqual(resumed.state, "DWELLING")
         # Kept, not reset (a reset would read ~0); only closed frames add to it.
@@ -105,7 +105,7 @@ class IntentGateTests(unittest.TestCase):
         s.hold(0.40)
         s.hold(0.30, point=(160, 100), mouth=0.8)
         s.frame(point=(160, 100))
-        s.hold(0.15, point=(160, 100))
+        s.hold(0.10, point=(160, 100))
         moved = s.frame(point=(160, 100))
         self.assertEqual(moved.state, "DWELLING")
         self.assertLess(moved.progress, 0.1)
@@ -180,7 +180,7 @@ class IntentGateTests(unittest.TestCase):
     def test_pause_then_fresh_long_gesture_resumes_once(self):
         gate, s = self.active()
         s.hold(0.30)
-        s.hold(1.80, mouth=0.8)
+        s.hold(2.00, mouth=0.8)
         s.hold(0.30, mouth=0)
         s.hold(3.0, mouth=0.8)
         self.assertEqual(s.events, ["pause", "resume"])
@@ -192,7 +192,7 @@ class IntentGateTests(unittest.TestCase):
         gate, s = self.active()
         s.arm()
         s.frame(mouth=0.8)
-        s.hold(1.55, mouth=0.8)
+        s.hold(1.75, mouth=0.8)
         self.assertEqual(s.events, [])
         s.frame(mouth=0)
         self.assertTrue(gate.paused)
@@ -205,13 +205,13 @@ class IntentGateTests(unittest.TestCase):
         self.assertTrue(gate.paused)
         self.assertEqual(s.events, [])
         s.hold(0.30, mouth=0)
-        s.hold(1.80, mouth=0.9)
+        s.hold(2.00, mouth=0.9)
         self.assertEqual(s.events, ["resume"])
 
     def test_release_between_click_max_and_pause_min_cancels(self):
         gate, s = self.active()
         s.arm()
-        s.short_mouth(seconds=1.20)
+        s.short_mouth(seconds=1.45)
         self.assertEqual(s.events, [])
         self.assertFalse(gate.paused)
 
@@ -220,9 +220,11 @@ class IntentGateTests(unittest.TestCase):
         s.arm()
         r = s.hold(0.50, mouth=0.8)
         self.assertEqual(r.reason, "release_short_for_click_hold_long_for_pause")
-        r = s.hold(0.70, mouth=0.8)
+        self.assertEqual(r.progress, 1.0)
+        r = s.hold(1.00, mouth=0.8)
         self.assertEqual(r.reason, "keep_holding_to_pause")
-        self.assertGreater(r.progress, 0.6)
+        self.assertGreater(r.progress, 0.3)
+        self.assertLess(r.progress, 1.0)
 
     def test_ineligible_hold_shows_no_pause_progress(self):
         gate, s = self.active()
@@ -272,23 +274,24 @@ class IntentGateTests(unittest.TestCase):
         s.hold(0.30, mouth=0)
         self.assertTrue(gate.paused)
         self.assertEqual(s.events, ["pause"])
-        s.hold(1.80, mouth=0.8)
+        s.hold(2.00, mouth=0.8)
         s.frame(mouth=0)
         self.assertEqual(s.events, ["pause", "resume"])
 
     def test_timeout_requires_a_new_dwell_and_gesture(self):
         _, s = self.active()
         s.arm()
-        s.hold(1.90)
+        s.hold(2.05)
         s.short_mouth()
         self.assertNotIn("click", s.events)
 
-    def test_confirmation_release_must_also_be_inside_armed_window(self):
+    def test_confirmation_started_before_expiry_can_finish_closing(self):
         _, s = self.active()
-        s.arm()
-        s.hold(1.60)
-        s.short_mouth(seconds=0.35)
-        self.assertNotIn("click", s.events)
+        armed = s.arm()
+        s.hold(1.85)
+        release = s.short_mouth(seconds=0.35)
+        self.assertEqual(release.events, ("click",))
+        self.assertEqual(release.point, armed.point)
 
     def test_live_movement_cancels_even_when_output_was_frozen(self):
         _, s = self.active()
@@ -334,7 +337,7 @@ class IntentGateTests(unittest.TestCase):
     def test_dwell_long_pause_has_no_early_click(self):
         gate, s = self.active("dwell")
         s.hold(0.40)
-        s.hold(1.80, mouth=0.8)
+        s.hold(2.00, mouth=0.8)
         self.assertEqual(s.events, ["pause"])
         self.assertTrue(gate.paused)
 
@@ -400,7 +403,7 @@ class IntentGateTests(unittest.TestCase):
         [dwell] = self.records(s, "dwell")
         self.assertEqual(dwell["outcome"], "armed")
         self.assertGreater(dwell["travel_s"], 0.3)
-        self.assertGreaterEqual(dwell["settle_s"], 0.7)
+        self.assertGreaterEqual(dwell["settle_s"], 0.55)
         self.assertAlmostEqual(dwell["total_s"], dwell["travel_s"] + dwell["settle_s"], places=2)
         self.assertGreater(dwell["anchor_resets"], 5)
         self.assertEqual(dwell["mouth_interruptions"], 0)
@@ -408,10 +411,10 @@ class IntentGateTests(unittest.TestCase):
     def test_dwell_record_counts_jitter_resets_while_settled(self):
         _, s = self.active()
         s.hold(0.30)
-        for i in range(1, 41):             # slow 30 px/s drift: resets while "settled"
-            s.frame(point=(100 + i * 1.5, 100))
+        for i in range(1, 41):             # slow 50 px/s drift: resets while "settled"
+            s.frame(point=(100 + i * 2.5, 100))
             self.assertNotEqual(s.result.state, "ARMED")
-        s.hold(1.0, point=(160, 100))
+        s.hold(1.0, point=(200, 100))
         [dwell] = self.records(s, "dwell")
         self.assertGreaterEqual(dwell["settle_resets"], 2)
         self.assertEqual(dwell["settle_resets"], dwell["anchor_resets"])
@@ -472,10 +475,76 @@ class IntentGateTests(unittest.TestCase):
         self.assertEqual(s.events, [])
         # A long hold in the zone still pauses instead of clicking.
         s.hold(0.30, point=(300.0, 300.0))
-        s.hold(1.70, point=(300.0, 300.0), mouth=0.8)
+        s.hold(2.00, point=(300.0, 300.0), mouth=0.8)
         s.frame(point=(300.0, 300.0))
         self.assertEqual(s.events, ["pause"])
         self.assertTrue(gate.paused)
+
+    # ---- robustness & comfort refinements --------------------------------
+
+    def test_rearm_tolerates_brief_deadband_glitch_but_not_sustained(self):
+        gate, s = self.active("mouth", cooldown_s=0)
+        s.frame(mouth=0.0, dt=0.05)       # start closed
+        s.frame(mouth=0.0, dt=0.05)       # banked 0.05 s
+        s.frame(mouth=0.35, dt=0.05)      # 1-frame noise in deadband (<= 0.06 s)
+        s.frame(mouth=0.0, dt=0.05)       # resume closed
+        s.frame(mouth=0.0, dt=0.05)       # banked 0.10 s -> rearmed
+        self.assertTrue(gate.rearmed)
+        # Sustained deadband (> REARM_GLITCH_GRACE_S) wipes banked closed time.
+        gate.reset()
+        s.frame(mouth=0.0, dt=0.05)
+        s.frame(mouth=0.0, dt=0.05)
+        s.frame(mouth=0.35, dt=0.05)
+        s.frame(mouth=0.35, dt=0.05)
+        s.frame(mouth=0.35, dt=0.05)
+        s.frame(mouth=0.0, dt=0.05)
+        self.assertFalse(gate.rearmed)
+
+    def test_not_rearmed_long_hold_sets_close_alert(self):
+        gate = IntentGate()
+        s = Stream(gate)
+        s.hold(0.40, mouth=0.8)
+        self.assertFalse(gate.close_alert)
+        s.hold(0.60, mouth=0.8)
+        self.assertTrue(gate.close_alert)
+        s.frame(mouth=0.0)
+        self.assertFalse(gate.close_alert)
+
+    def test_dwell_tolerates_brief_micro_excursion_without_resetting(self):
+        _, s = self.active()
+        s.hold(0.50)                      # rearmed + ~0.40 s banked
+        before = s.result.progress
+        self.assertGreater(before, 0.4)
+        # 1-frame slight excursion (25 px > 22 px, within 1.35 * 22 = 29.7 px)
+        out = s.frame(point=(125.0, 100.0))
+        self.assertEqual(out.state, "DWELLING")
+        self.assertAlmostEqual(out.progress, before, places=3)
+        back = s.frame(point=(100.0, 100.0))
+        self.assertEqual(back.state, "DWELLING")
+        self.assertGreaterEqual(back.progress, before)
+        # Remaining ~0.25 s finishes arming without resetting from zero.
+        s.hold(0.30)
+        self.assertEqual(s.result.state, "ARMED")
+
+    def test_idle_armed_expiry_waits_quietly_until_move_or_mouth(self):
+        _, s = self.active()
+        s.arm()
+        s.hold(2.10)                      # expires with 0 mouth attempts
+        self.assertEqual((s.result.state, s.result.reason), ("WAIT_EXIT", "idle_after_expire"))
+        s.hold(2.00)                      # stays quiet, never cycles back to ARMED
+        self.assertEqual((s.result.state, s.result.reason), ("WAIT_EXIT", "idle_after_expire"))
+        # Moving outside stable_radius unlocks dwell immediately.
+        s.frame(point=(140.0, 100.0))
+        self.assertEqual(s.result.state, "DWELLING")
+        # Expiring again and waking with a mouth gesture also unlocks without clicking.
+        s.hold(0.80, point=(140.0, 100.0))
+        self.assertEqual(s.result.state, "ARMED")
+        s.hold(2.10, point=(140.0, 100.0))
+        self.assertEqual((s.result.state, s.result.reason), ("WAIT_EXIT", "idle_after_expire"))
+        s.short_mouth(point=(140.0, 100.0))
+        self.assertEqual(s.events, [])
+        s.hold(0.80, point=(140.0, 100.0))
+        self.assertEqual(s.result.state, "ARMED")
 
     def test_outside_or_cleared_zone_needs_dwell_again(self):
         gate, s = self.active()
