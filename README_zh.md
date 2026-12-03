@@ -37,14 +37,14 @@ cd /你的下载目录/facepilot_mac
 pdm use -f python3.12
 pdm install
 pdm run model
-pdm run speech-model   # 可选：语音输入用的 SenseVoice 与 Silero VAD（约 165 MB）
+pdm run speech-model   # 全功能启动所需的 SenseVoice 与 Silero VAD（约 165 MB）
 ```
 
 PDM 会在项目内创建 `.venv`，`start_*.command` 直接使用其中的 Python。常用命令：`pdm run practice`（虚拟靶场）、`pdm run control`（系统鼠标）、`pdm run test`（自动测试）。也可以 `source .venv/bin/activate` 后按下文直接运行 `python -m facepilot`。
 
 不用 PDM 时，`requirements.txt` 保留了同一组版本，可用 `python -m pip install --only-binary=:all: -r requirements.txt` 安装。
 
-也可在终端执行 `bash setup_mac.command`。它用 PDM 在本项目下创建虚拟环境、安装依赖并下载官方模型；如果没有 PDM 或 Python 3.11/3.12，会停止并给出说明。首次安装需联网；应用运行期间不发送视频或图像到网络。
+也可在终端执行 `bash setup_mac.command`。它用 PDM 在本项目下创建虚拟环境、安装依赖并下载人脸和语音模型。如果没有 PDM 或 Python 3.11/3.12，会停止并给出说明。首次安装需联网，应用运行期间不发送视频或图像到网络。
 
 模型从 Google 的固定版本地址下载，写入 `models/face_landmarker.task`；该文件已存在时脚本直接跳过。模型不包含在代码包中。若所在网络无法连接该地址，可在可访问网络上下载同一个文件，直接放到该路径即可。
 
@@ -77,21 +77,24 @@ python -m facepilot
 
 ## 3. 在 Mac 上控制系统鼠标
 
+运行 `./start_control.command` 可同时使用头动指针、左键点击、三连眨拖拽和 Chrome 输入框听写。
+
 ### 三连眨拖拽
 
 - **拖拽靶场**用 `./start_drag.command` 启动。完成张嘴和眨眼校准后，在同一个实心圆内连续眨眼三次。允许每次眨眼落在圆内的不同位置。抓住后把圆完整拖进虚线圈，短张嘴再闭嘴放下。
-- **系统鼠标**用 `./start_control.command` 启动。在同一个窗口内连续眨眼三次，第三次睁眼时在光标处按下左键。拖动窗口时对准标题栏或应用原有的拖动区域。短张嘴再闭嘴松开，长张嘴会松开并暂停。
+- **系统鼠标**在同一个窗口内连续眨眼三次，第三次睁眼时在光标处按下左键。拖动窗口时对准标题栏或应用原有的拖动区域。短张嘴再闭嘴松开，长张嘴会松开并暂停。
 - 在 FacePilot 主窗口按 `B` 可重新校准眨眼。眨眼和刚睁眼的帧暂停更新头姿指针。松开手势和自动暂停仍使用已有的张嘴配置。
 
 先在“系统设置 → 隐私与安全性”里允许实际启动 Python 的应用（例如 Terminal、iTerm 或 VS Code）：
 
 - **摄像头**：用于采集视频。
 - **辅助功能**：用于向桌面发送鼠标事件。
+- **麦克风**：用于 Chrome 输入框听写。
 
 更改权限后，完全退出并重新打开该应用，再运行程序。通过终端启动时通常由 Terminal 等宿主获得授权；若仍被拒绝，应以系统实际提示的进程为准检查。程序不需要截图，不要求屏幕录制权限，也不安装全局键盘监听器。
 
 ```bash
-python -m facepilot --control
+./start_control.command
 ```
 
 系统模式启动时会依次校准中立头姿、张嘴和眨眼。已通过参数、配置或个人档案提供张嘴阈值时，直接使用该阈值，然后继续眨眼校准。完成全部校准后，**真实系统控制仍保持暂停**。先闭嘴，再长张嘴达到阈值启动，之后闭嘴复位。把指针移到要操作的位置，按同样的“停留 → 张嘴 → 闭嘴”流程点击。
@@ -109,13 +112,13 @@ python -m facepilot --control --action scroll-down
 python -m facepilot --control --action scroll-up
 ```
 
-这些模式把每次确认映射到同一种动作。**当前没有无手动态切换动作的浮动菜单，也没有拖拽和自有屏幕键盘。** 可以用左击操作已打开的系统辅助键盘；完整辅助工作流属于后续扩展。
+这些模式把每次确认映射到同一种动作。Chrome 输入框听写通过左键确认触发。可以用左击操作已打开的系统辅助键盘。
 
 ### 语音输入（Chrome 输入框）
 
 ```bash
-pdm run speech-model                          # 首次：下载模型到 models/speech/
-python -m facepilot --control --dictation     # 或 pdm run dictate
+pdm run speech-model          # 尚未安装语音模型时，下载到 models/speech/
+./start_control.command       # 同时启用系统鼠标和听写
 ```
 
 流程：用头动加确认动作**点进 Chrome 里的输入框** → 叠加层顶部出现“请说话”，指针冻结 → **直接说话**，每说完一句（停顿约 0.5 秒）就把带标点的文字输入到光标处 → 说完再停顿约 1.5 秒自动结束，指针恢复。

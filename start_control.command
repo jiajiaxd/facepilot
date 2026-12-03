@@ -5,4 +5,4 @@ if [ ! -x .venv/bin/python ]; then
     echo "First run: bash setup_mac.command"
     exit 1
 fi
-exec .venv/bin/python -m facepilot --control "$@"
+exec .venv/bin/python -m facepilot --control --dictation "$@"

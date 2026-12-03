@@ -19,5 +19,6 @@ fi
 pdm use -f "$FACEPILOT_PYTHON"
 pdm install
 pdm run model
-echo "Ready. Run: pdm run practice"
-echo "See README_zh.md before enabling --control."
+pdm run speech-model
+echo "Ready. Run: ./start_practice.command or ./start_control.command"
+echo "See README_zh.md for macOS permissions."
