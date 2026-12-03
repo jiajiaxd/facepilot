@@ -272,7 +272,6 @@ kbd {
 /* ---- 底栏 ---- */
 .footer { padding: 12px 28px 14px; }
 .message { margin: 0; font-size: 15px; font-weight: 500; min-height: 1.55em; }
-.fine { margin: 2px 0 0; color: var(--muted); font-size: 12px; }
 
 @media (max-width: 860px) {
   body { overflow: auto; }
