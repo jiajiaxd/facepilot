@@ -10,6 +10,7 @@ from dataclasses import replace
 import numpy as np
 
 from facepilot import app
+from facepilot.blink import BlinkSettings
 from facepilot.chrome_focus import CHROME_EXECUTABLE, FocusResult, FocusWatcher, classify
 from facepilot.dictation import (FINISHING, IDLE, LISTENING, WAITING, DictationConfig,
                                  DictationController, UndoOffer, backspaces_for, is_delete_command)
@@ -583,10 +584,16 @@ class EngineDictationTests(unittest.TestCase):
         session.output_ready.set()
         self.session = session
         self.thread = threading.Thread(target=session.run, daemon=True)
-        self.thread.start()
-        self.addCleanup(self.stop)
-        # 校准瞬间完成后，系统模式处于暂停：用键盘恢复。
-        self.assertTrue(wait_for(lambda: (session.snapshot() or {}).get("state") == "PAUSED"))
+        # 听写使用已校准的系统鼠标，启动手势由拖拽集成测试覆盖。
+        with (unittest.mock.patch("facepilot.engine.BlinkCalibrator") as blink,
+              unittest.mock.patch("facepilot.engine.CALIBRATION_DONE_HOLD_S", 0)):
+            blink.return_value.update.return_value = BlinkSettings()
+            blink.return_value.progress = 1.0
+            blink.return_value.rounds = []
+            self.thread.start()
+            self.addCleanup(self.stop)
+            self.assertTrue(wait_for(lambda: (session.snapshot() or {}).get("calibration", 0) is None))
+        self.assertTrue(session.gate.paused)
         session.request("toggle_pause")
         return session
 

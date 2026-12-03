@@ -163,7 +163,7 @@ class Session:
         camera, tracker, mouse = self.camera, self.tracker, self.mouse
         drag = self.drag
         virtual_drag = practice.task == "drag"
-        blink_cal = BlinkCalibrator(cfg.max_frame_gap_s) if virtual_drag and not args.simulate else None
+        blink_cal = BlinkCalibrator(cfg.max_frame_gap_s) if drag is not None and not args.simulate else None
         mouse_region = getattr(mouse, "drag_region", None)
         stop = stop or threading.Event()
 
@@ -183,7 +183,7 @@ class Session:
         message = "请保持头部不动、闭嘴 1.5 秒，以设定中立位置。"
         selection = None
         selection_id = 0
-        # 张嘴校准完成后短暂禁止选择，让人注意到已完成，而不是继续做校准动作。
+        # 校准全部完成后留出时间提示，避免把校准动作当成操作。
         start_after = None
         blink_completed = False
         last_output = None
@@ -570,12 +570,11 @@ class Session:
                 elif calibration is not None and mapper.neutral is not None and mouth_cal is not None:
                     done = len(mouth_cal.peaks)
                     message = (texts.MOUTH_ERRORS.get(mouth_cal.error, "") if mouth_cal.error and not done else
-                               f"校准 2/2：像平时选择那样张嘴，再闭上（{done}/{mouth_cal.gestures}）。")
+                               f"张嘴校准：像平时选择那样张嘴，再闭上（{done}/{mouth_cal.gestures}）。")
                 elif calibration is not None and mapper.neutral is not None and blink_cal is not None:
                     message = blink_cal.message
                 elif calibration is not None:
-                    step = " 1/2" if mouth_cal is not None else ""
-                    message = f"校准{step}：保持头部不动、闭嘴 1.5 秒。"
+                    message = "中立头姿校准：保持头部不动、闭嘴 1.5 秒。"
                 elif signal is not None and not signal.valid:
                     reason = texts.face_reason(signal.reason)
                     message = (f"{reason}。控制已暂停。" if camera.error else

@@ -104,34 +104,42 @@ class BlinkDragTests(unittest.TestCase):
         self.assertTrue(summary["completed"])
         self.assertEqual((summary["pickups"], summary["drops"], summary["hits"], summary["clicks"]), (15, 15, 15, 0))
 
-    def test_desktop_engine_drops_and_releases_immediately_on_tracking_loss(self):
-        args, cfg = app.arguments(["--control", "--no-log", "--mouth-open", ".5", "--mouth-close", ".2",
-                                   "--max-seconds", "5"])
+    def test_desktop_engine_calibrates_mouth_and_blink_then_releases_drags(self):
+        args, cfg = app.arguments(["--control", "--no-log", "--max-seconds", "17"])
         session = engine.Session(args, cfg)
         clock = SimpleNamespace(now=0.0)
 
         def tick(_):
             clock.now = round(clock.now + .02, 6)
-            if clock.now == .04:
+            if clock.now == 4.2:
+                # Calibration must not allow keyboard activation or output.
                 session.request("toggle_pause")
 
         session.mapper = HeadMapper(Practice.AREA)
-        session.mapper.calibrate = lambda *_: setattr(session.mapper, "neutral", (.5, .5)) or 1.0
         frame = np.zeros((8, 8, 3), dtype=np.uint8)
         session.camera = SimpleNamespace(snapshot=lambda: (clock.now, clock.now, frame), error=None)
 
         def signal(*_):
             now = clock.now
-            blink = .8 if any(t <= now < t + .12 for t in (.6, .9, 1.2, 2.8, 3.1, 3.4)) else .03
-            mouth = .8 if 2 <= now < 2.22 else .03
+            calibration_blinks = (4.4, 4.7, 5.0, 6.2, 6.5, 6.8, 8.0, 8.3, 8.6)
+            drag_blinks = (13.0, 13.3, 13.6, 15.2, 15.5, 15.8)
+            blink = .8 if any(t <= now < t + .12 for t in calibration_blinks + drag_blinks) else .03
+            short_mouth = any(t <= now < t + .22 for t in (2.0, 2.5, 3.0, 14.4))
+            mouth = .8 if short_mouth or 10.6 <= now < 12.6 else .03
             head = (.55, .58) if blink > .5 else (.5, .5)
-            valid = not 4 <= now < 4.1
+            valid = not 16.3 <= now < 16.4
             return FaceSignal(valid, "Tracking" if valid else "No face", head, mouth, blink, blink)
 
         session.tracker = SimpleNamespace(process=signal)
         trace = []
-        mouse = SimpleNamespace(where=(390, 397.5), held=False)
-        mouse.move = lambda *point: setattr(mouse, "where", point)
+        moves = []
+        mouse = SimpleNamespace(where=(390, 397.5))
+
+        def move(*point):
+            mouse.where = point
+            moves.append(clock.now)
+
+        mouse.move = move
         mouse.position = lambda: mouse.where
         mouse.drag_region = lambda _: (15, 24)
         mouse.click = lambda *a, **k: trace.append(("click", clock.now))
@@ -139,8 +147,19 @@ class BlinkDragTests(unittest.TestCase):
         mouse.button_up = lambda: trace.append(("up", clock.now))
         session.mouse = mouse
         session.logger = EventLog(None, {}, enabled=False)
+        calibration_events = []
+
+        def record(event, **_):
+            if event.endswith("calibration_complete"):
+                calibration_events.append((event, clock.now))
+
+        session.logger.write = record
         session.output_ready.set()
         with patch.object(engine, "time", SimpleNamespace(monotonic=lambda: clock.now, sleep=tick)):
             session.run(interactive=False)
+        self.assertEqual([event for event, _ in calibration_events],
+                         ["calibration_complete", "mouth_calibration_complete", "blink_calibration_complete"])
+        self.assertGreater(moves[0], calibration_events[-1][1])
+        self.assertGreaterEqual(moves[0], round(10.6 + cfg.pause_hold_s, 6))
         self.assertEqual([kind for kind, _ in trace], ["down", "up", "down", "up"])
-        self.assertEqual(trace[-1], ("up", 4.0))
+        self.assertEqual(trace[-1], ("up", 16.3))
