@@ -2,7 +2,8 @@
 name = "facepilot"
 version = "0.1.0"
 description = "Camera-only head pointer with dwell + mouth dual-condition confirmation (macOS demo)."
-readme = "README_zh.md"
+readme = "README.md"
+license = "MIT"
 requires-python = ">=3.11,<3.13"
 # Deliberately pinned for the Tasks API and both Intel / Apple Silicon Mac wheels.
 # Do not also install opencv-python or headless variants.

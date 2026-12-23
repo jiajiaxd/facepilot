@@ -1,22 +1,6 @@
-# FacePilot：纯摄像头头控与双条件确认 Demo
+# FacePilot 使用指南
 
-**推荐先运行虚拟靶场，再启用 macOS 系统鼠标。** 本项目使用普通 RGB 摄像头、MediaPipe 面部关键点与 `jawOpen` 表情系数，实现“头动定位 → 稳定停留 → 新张嘴 → 闭嘴确认”。默认不操控系统鼠标。
-
-这是一个面向课程研究的可运行源码原型。**当前没有实现屏幕注视点估计**，也不识别人脸身份。它用上半脸在摄像头图像中的位移控制指针；不能把界面的指针停留称为已经测得的生理凝视。
-
-## 已包含什么
-
-- 自动采集 1.5 秒闭嘴、稳定的中立头部位置；可调灵敏度与按实际时间计算的平滑。
-- 按人校准张嘴阈值：根据本人闭嘴基线和 3 次张嘴峰值计算开/闭两道阈值，可存为个人档案复用。
-- 三种可比较的确认方式：`dual` 停留后短张嘴、`dwell` 停留、`mouth` 短张嘴。
-- 候选坐标锁定、开闭嘴滞回、确认超时、移开取消、冷却、一次动作一次触发。
-- 长张嘴暂停/恢复；人脸丢失、检测到多人、旧帧或输入异常时暂停。
-- 虚拟目标点选、无点击意图观察任务、仅记录事件的 JSONL 日志、CSV 汇总工具。
-- macOS 主显示器鼠标移动及单击；启动参数可选右键、双击或单步滚动。
-- 可选的中文语音输入（`--dictation`）：在 Chrome 里点进输入框后自动待听，直接说话即可输入，移动头部取消；说“删掉”撤销上一句，结束后可用“撤销输入”按钮撤销整段；本地 SenseVoice 识别，不联网、不保存音频。
-- 系统适配器与视觉、交互逻辑分离。Mac 原生输入通过标准库 `ctypes` 调用 Core Graphics，不需要 PyAutoGUI。
-- 中文界面基于 [pywebview](https://pywebview.flowrl.com/)（系统 WebKit 窗口，HTML/CSS 绘制，不加载任何外部资源）。系统模式另有透明、点击穿透、置顶的桌面叠加层，在真实光标旁显示停留进度和状态。
-- 明确标记的模拟模式，用于检查软件流程；模拟命中率不能当作摄像头或用户实验结果。
+[返回项目首页](../README.md)
 
 ## 环境与验证状态
 
@@ -24,25 +8,24 @@
 
 固定版本的公开 wheel 信息：[MediaPipe](https://pypi.org/project/mediapipe/0.10.21/)、[OpenCV](https://pypi.org/project/opencv-contrib-python/4.11.0.86/)、[JAXlib](https://pypi.org/project/jaxlib/0.4.38/)。OpenCV 这组 Mac 包要求 macOS 13+，不能仅依据 MediaPipe 的 macOS 11+ 标签判断整个项目的最低系统版本。
 
-本次已在 **Linux / Python 3.12** 完成依赖安装、自动测试、模型推理和模拟流程验证。**尚未在真实 Mac 上验证 AVFoundation 摄像头、TCC 权限、Retina 桌面坐标与目标应用消费鼠标事件。** 详见 [验证记录](docs/VALIDATION_zh.md) 与 [Mac 首次验收](docs/MAC_TEST_PLAN_zh.md)。
+本次已在 **Linux / Python 3.12** 完成依赖安装、自动测试、模型推理和模拟流程验证。**尚未在真实 Mac 上验证 AVFoundation 摄像头、TCC 权限、Retina 桌面坐标与目标应用消费鼠标事件。** 详见 [验证记录](VALIDATION_zh.md) 与 [Mac 首次验收](MAC_TEST_PLAN_zh.md)。
 
 语音输入是后加的功能，已在一台 **Apple Silicon Mac / Python 3.12** 上单独验证了几个环节：Chrome 输入框识别、往 Chrome 注入中文（含输入法开启时）、SenseVoice 对合成中文语音的识别。**尚未在真人、真实麦克风、摄像头控制的完整流程中验收**，见 Mac 首次验收中的“语音输入”一节。
 
 ## 1. 安装
 
-本项目用 [PDM](https://pdm-project.org) 管理环境，依赖写在 `pyproject.toml`，锁定在 `pdm.lock`。解压后进入 `facepilot_mac`。终端示例：
+本项目用 [PDM](https://pdm-project.org) 管理环境，依赖写在 `pyproject.toml`，锁定在 `pdm.lock`。在仓库根目录运行以下命令。
 
 ```bash
-cd /你的下载目录/facepilot_mac
 pdm use -f python3.12
 pdm install
 pdm run model
 pdm run speech-model   # 全功能启动所需的 SenseVoice 与 Silero VAD（约 165 MB）
 ```
 
-PDM 会在项目内创建 `.venv`，`start_*.command` 直接使用其中的 Python。常用命令：`pdm run practice`（虚拟靶场）、`pdm run control`（系统鼠标）、`pdm run test`（自动测试）。也可以 `source .venv/bin/activate` 后按下文直接运行 `python -m facepilot`。
+PDM 会在项目内创建 `.venv`，`start_*.command` 直接使用其中的 Python。下文的 `python -m facepilot` 示例需先运行 `source .venv/bin/activate`。常用命令：`pdm run practice`（虚拟靶场）、`pdm run control`（系统鼠标）、`pdm run test`（自动测试）。
 
-不用 PDM 时，`requirements.txt` 保留了同一组版本，可用 `python -m pip install --only-binary=:all: -r requirements.txt` 安装。
+不用 PDM 时，`requirements.txt` 保留了同一组版本，可用 `python -m pip install -r requirements.txt` 安装。
 
 也可在终端执行 `bash setup_mac.command`。它用 PDM 在本项目下创建虚拟环境、安装依赖并下载人脸和语音模型。如果没有 PDM 或 Python 3.11/3.12，会停止并给出说明。首次安装需联网，应用运行期间不发送视频或图像到网络。
 
@@ -80,12 +63,6 @@ python -m facepilot
 
 运行 `./start_control.command` 可同时使用头动指针、左键点击、三连眨拖拽和 Chrome 输入框听写。
 
-### 三连眨拖拽
-
-- **拖拽靶场**用 `./start_drag.command` 启动。完成张嘴和眨眼校准后，在同一个实心圆内连续眨眼三次。允许每次眨眼落在圆内的不同位置。抓住后把圆完整拖进虚线圈，短张嘴再闭嘴放下。
-- **系统鼠标**在同一个窗口内连续眨眼三次，第三次睁眼时在光标处按下左键。拖动窗口时对准标题栏或应用原有的拖动区域。短张嘴再闭嘴松开，长张嘴会松开并暂停。
-- 在 FacePilot 主窗口按 `B` 可重新校准眨眼。眨眼和刚睁眼的帧暂停更新头姿指针。松开手势和自动暂停仍使用已有的张嘴配置。
-
 先在“系统设置 → 隐私与安全性”里允许实际启动 Python 的应用（例如 Terminal、iTerm 或 VS Code）：
 
 - **摄像头**：用于采集视频。
@@ -116,6 +93,12 @@ python -m facepilot --control --action scroll-up
 ```
 
 这些模式把每次确认映射到同一种动作。Chrome 输入框听写通过左键确认触发。可以用左击操作已打开的系统辅助键盘。
+
+### 三连眨拖拽
+
+- **拖拽靶场**用 `./start_drag.command` 启动。完成张嘴和眨眼校准后，在同一个实心圆内连续眨眼三次。允许每次眨眼落在圆内的不同位置。抓住后把圆完整拖进虚线圈，短张嘴再闭嘴放下。
+- **系统鼠标**在同一个窗口内连续眨眼三次，第三次睁眼时在光标处按下左键。拖动窗口时对准标题栏或应用原有的拖动区域。短张嘴再闭嘴松开，长张嘴会松开并暂停。
+- 在 FacePilot 主窗口按 `B` 可重新校准眨眼。眨眼和刚睁眼的帧暂停更新头姿指针。松开手势和自动暂停仍使用已有的张嘴配置。
 
 ### 语音输入（Chrome 输入框）
 
@@ -226,7 +209,7 @@ python scripts/summarize_logs.py logs --output results.csv
 
 CSV 区分目标任务的错误选点与无意图任务的无意点击，保留 `simulated` 和 `completed`。无意点击率的分母是**有效控制分钟数**，排除暂停、校准和无效跟踪；同时记录总墙钟时间。应一起报告，避免通过大量暂停得到误导性的低误触率。异常退出缺少 summary 时，汇总不编造完整结果。诊断列（`dwell_*`、`mouth_*`、`armed_*`）只对带 `gate_diagnostics` 的日志填写，旧日志留空而不是填 0；它们同时适用于靶场和系统模式。
 
-更完整的研究设计在 [技术方案与实验设计](docs/RESEARCH_zh.md)。
+更完整的研究设计在 [技术方案与实验设计](RESEARCH_zh.md)。
 
 ## 6. 无摄像头的软件检查
 
@@ -254,14 +237,8 @@ python -m facepilot --render-preview preview.html
 | 头回到镜头后仍暂停 | 这是预定行为：闭嘴复位，再重新长张嘴恢复。必要时按 C 重新采集中立点。 |
 | 张嘴后没点 | 必须先出现“可以确认”并在 2.0 秒确认窗口内开始张嘴；1.25–1.8 秒间的动作只取消；未先闭嘴复位时张嘴不计数（暂停横幅会显示实时张嘴条与闭嘴绿线）。 |
 
-## 项目结构与课程贡献
+## 项目结构
 
 核心文件是 `vision.py`（相机、面部信号与头动映射）、`speech.py`（麦克风、VAD 与 SenseVoice 识别）、`dictation.py`（听写的待听/结束/取消时序）、`chrome_focus.py`（Chrome 输入框检测）、`interaction.py`（可独立测试的确认状态机）、`mouth_calibration.py`（按人计算张嘴阈值）、`macos.py`（原生系统输入）、`engine.py`（主循环，与界面无关）、`gui.py` 与 `webui/`（pywebview 窗口、叠加层和页面）、`texts.py`（中文文案）、`app.py`（命令行入口）、`experiment.py`（测量与事件日志）。
 
 引擎在后台线程运行，每帧生成一份状态快照；页面通过 pywebview 的 JS API 轮询快照、发送命令。日志中的状态名和原因代码保持英文原值，界面负责翻译，因此新旧日志可以一起汇总。
-
-用户附件《课程大作业安排》要求 Python 可运行项目、两人合作、先完成核心功能再增加改进。可将分工设为视觉与校准，以及交互与 Mac 适配/实验。建议课题名为：**《基于普通摄像头的上肢障碍用户免手操作原型：头动定位与时序双条件确认》**。
-
-头控和张嘴点击已有先例，改进应落在时序确认、个体调参、取消机制与对照实验；不能把调用预训练模型写成自己训练了眼动网络。报告应注明开源和 AI 辅助，并能解释核心逻辑。
-
-来源比较见 [五个参考仓库](docs/REPOSITORIES_zh.md)，依赖与模型说明见 [第三方说明](THIRD_PARTY_NOTICES.md)。

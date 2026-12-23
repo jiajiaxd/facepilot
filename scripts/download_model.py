@@ -27,7 +27,7 @@ def main():
         return 0
     except Exception as exc:
         print(f"Download failed: {exc}\nOfficial URL: {URL}\n"
-              "See README for manual download.", file=sys.stderr)
+              "See docs/GUIDE_zh.md for manual download.", file=sys.stderr)
         return 1
 
 

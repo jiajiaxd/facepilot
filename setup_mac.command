@@ -21,4 +21,4 @@ pdm install
 pdm run model
 pdm run speech-model
 echo "Ready. Run: ./start_practice.command or ./start_control.command"
-echo "See README_zh.md for macOS permissions."
+echo "See README.md for macOS permissions."
